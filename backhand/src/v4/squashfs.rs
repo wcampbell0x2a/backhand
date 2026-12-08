@@ -260,7 +260,7 @@ impl<'b> Squashfs<'b> {
                 (kind.inner.type_endian, superblock.compressor),
             ) {
                 Ok(co) => {
-                    if !reader.end() {
+                    if !reader.try_end()? {
                         error!("invalid compression, not all bytes read");
                         None
                     } else {

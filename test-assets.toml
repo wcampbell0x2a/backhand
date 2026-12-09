@@ -66,12 +66,12 @@ url = "https://wcampbell.dev/squashfs/testing/test_21/out.squashfs"
 [test_assets.openwrt_tplink_archera7v5]
 filepath = "test-assets/test_openwrt_tplink_archera7v5/openwrt-22.03.2-ath79-generic-tplink_archer-a7-v5-squashfs-factory.bin"
 hash = "ce0bfab79550885cb7ced388caaaa9bd454852bf1f9c34789abc498eb6c74df6"
-url = "https://downloads.openwrt.org/releases/22.03.2/targets/ath79/generic/openwrt-22.03.2-ath79-generic-tplink_archer-a7-v5-squashfs-factory.bin"
+url = "https://archive.openwrt.org/releases/22.03.2/targets/ath79/generic/openwrt-22.03.2-ath79-generic-tplink_archer-a7-v5-squashfs-factory.bin"
 
 [test_assets.netgear_ex6100v2]
 filepath = "test-assets/test_openwrt_netgear_ex6100v2/openwrt-22.03.2-ipq40xx-generic-netgear_ex6100v2-squashfs-factory.img"
 hash = "9608a6cb558f1a4aa9659257f7c0b401f94343d10ec6e964fc4a452b4f91bea4"
-url = "https://downloads.openwrt.org/releases/22.03.2/targets/ipq40xx/generic/openwrt-22.03.2-ipq40xx-generic-netgear_ex6100v2-squashfs-factory.img"
+url = "https://archive.openwrt.org/releases/22.03.2/targets/ipq40xx/generic/openwrt-22.03.2-ipq40xx-generic-netgear_ex6100v2-squashfs-factory.img"
 
 [test_assets.appimage_plexamp]
 filepath = "test-assets/test_appimage_plexamp/Plexamp-4.6.1.AppImage"

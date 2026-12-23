@@ -1,5 +1,6 @@
 use core::num::NonZeroUsize;
 use no_std_io2::io::{Read, Seek, Write};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{Cursor, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -20,14 +21,63 @@ use crate::v4::filesystem::node::{InnerNode, LazyFile, Nodes};
 use crate::v4::filesystem::normalize_squashfs_path;
 use crate::v4::fragment;
 use crate::v4::id::Id;
+use crate::v4::inode::InodeId;
 use crate::v4::metadata::{self, METADATA_MAXSIZE, MetadataWriter};
 use crate::v4::reader::WriteSeek;
 use crate::v4::squashfs::SuperBlock;
+use crate::v4::unix_string::OsStrExt;
 use crate::{
     DEFAULT_BLOCK_SIZE, DEFAULT_PAD_LEN, FilesystemReader, Flags, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE,
     Node, NodeHeader, SquashfsBlockDevice, SquashfsCharacterDevice, SquashfsDir,
     SquashfsFileWriter,
 };
+
+/// Inodes of the image being written. Hard links share one inode.
+struct InodeTable {
+    /// Inode number of each node, in node order
+    numbers: Vec<usize>,
+    /// Hard link count of each inode
+    links: Vec<u32>,
+    /// Position and type of each inode, once written
+    written: Vec<Option<(u32, u16, InodeId)>>,
+}
+
+impl InodeTable {
+    fn new<T>(nodes: &[Node<T>]) -> Self {
+        let mut numbers = Vec::with_capacity(nodes.len());
+        let mut links = vec![];
+        let mut seen = HashMap::new();
+        for node in nodes {
+            // `inode_number` is the number in the source image, `None` for a new or replaced file
+            let source = match node.inner {
+                InnerNode::File(_) => node.inode_number,
+                _ => None,
+            };
+            let number = match source.and_then(|source| seen.get(&source).copied()) {
+                Some(number) => number,
+                None => {
+                    links.push(0);
+                    if let Some(source) = source {
+                        seen.insert(source, links.len());
+                    }
+                    links.len()
+                }
+            };
+            links[number - 1] += 1;
+            numbers.push(number);
+        }
+        let written = vec![None; links.len()];
+        Self { numbers, links, written }
+    }
+
+    fn number(&self, node_id: NonZeroUsize) -> usize {
+        self.numbers[node_id.get() - 1]
+    }
+
+    fn links(&self, node_id: NonZeroUsize) -> u32 {
+        self.links[self.number(node_id) - 1]
+    }
+}
 
 /// Representation of SquashFS filesystem to be written back to an image
 /// - Use [`Self::from_fs_reader`] to write with the data from a previous SquashFS image
@@ -352,12 +402,19 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
     }
 
     /// Take a mutable reference to existing file at `find_path`
+    ///
+    /// If the file is a hard link, this separates it from the other links, which keep their data.
     pub fn mut_file<S>(&mut self, find_path: S) -> Option<&mut SquashfsFileWriter<'a, 'b, 'c>>
     where
         S: AsRef<Path>,
     {
         self.mut_node(find_path).and_then(|node| {
-            if let InnerNode::File(file) = &mut node.inner { Some(file) } else { None }
+            if let InnerNode::File(file) = &mut node.inner {
+                node.inode_number = None;
+                Some(file)
+            } else {
+                None
+            }
         })
     }
 
@@ -531,15 +588,23 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
         block_size: u32,
         mut writer: W,
         data_writer: &mut DataWriter<'b>,
+        inodes: &InodeTable,
     ) -> Result<(), BackhandError>
     where
         W: WriteSeek,
     {
-        let files = self.root.nodes.iter_mut().filter_map(|node| match &mut node.inner {
-            InnerNode::File(file) => Some(file),
+        let nodes = self.root.nodes.iter_mut().zip(&inodes.numbers);
+        let files = nodes.filter_map(|(node, number)| match &mut node.inner {
+            InnerNode::File(file) => Some((number, file)),
             _ => None,
         });
-        for file in files {
+        let mut written: HashMap<usize, (usize, Added)> = HashMap::new();
+        for (number, file) in files {
+            // the data of a hard link is written once
+            if let Some((filesize, added)) = written.get(number) {
+                *file = SquashfsFileWriter::Consumed(*filesize, added.clone());
+                continue;
+            }
             let (filesize, added) = match file {
                 SquashfsFileWriter::UserDefined(file) => {
                     let file_ptr = Arc::clone(file);
@@ -581,9 +646,55 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
                 }
                 SquashfsFileWriter::Consumed(_, _) => unreachable!(),
             };
+            written.insert(*number, (filesize, added.clone()));
             *file = SquashfsFileWriter::Consumed(filesize, added);
         }
         Ok(())
+    }
+
+    /// Write a node with [`Self::write_inode_dir`], or link to its inode if that is already written
+    #[allow(clippy::too_many_arguments)]
+    fn write_node<'slf>(
+        &'slf self,
+        inode_writer: &'_ mut MetadataWriter,
+        dir_writer: &'_ mut MetadataWriter,
+        parent_node_id: u32,
+        node_id: NonZeroUsize,
+        superblock: &SuperBlock,
+        kind: &Kind,
+        id_table: &Vec<Id>,
+        inodes: &mut InodeTable,
+    ) -> Result<Entry<'slf>, BackhandError> {
+        let number = inodes.number(node_id);
+        if let Some((start, offset, t)) = inodes.written[number - 1] {
+            let node = self
+                .root
+                .node(node_id)
+                .ok_or(BackhandError::InternalState(err_text!("node not found")))?;
+            let name = node.fullpath.file_name().unwrap_or(OsStr::new("/")).as_bytes();
+            return Ok(Entry {
+                start,
+                offset,
+                inode: number.try_into().map_err(|e: std::num::TryFromIntError| {
+                    BackhandError::NumericConversion(err_text!("hard link inode: {}", e))
+                })?,
+                t,
+                name_size: (name.len() - 1) as u16,
+                name,
+            });
+        }
+        let entry = self.write_inode_dir(
+            inode_writer,
+            dir_writer,
+            parent_node_id,
+            node_id,
+            superblock,
+            kind,
+            id_table,
+            inodes,
+        )?;
+        inodes.written[number - 1] = Some((entry.start, entry.offset, entry.t));
+        Ok(entry)
     }
 
     /// Create SquashFS file system from each node of Tree
@@ -601,6 +712,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
         superblock: &SuperBlock,
         kind: &Kind,
         id_table: &Vec<Id>,
+        inodes: &mut InodeTable,
     ) -> Result<Entry<'slf>, BackhandError> {
         let node = &self
             .root
@@ -613,12 +725,13 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
                 return Entry::file(
                     filename,
                     node.header,
-                    node_id.get().try_into().map_err(|e: std::num::TryFromIntError| {
+                    inodes.number(node_id).try_into().map_err(|e: std::num::TryFromIntError| {
                         BackhandError::NumericConversion(err_text!("file node id: {}", e))
                     })?,
                     inode_writer,
                     *filesize,
                     added,
+                    inodes.links(node_id),
                     superblock,
                     kind,
                     id_table,
@@ -630,7 +743,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
                     filename,
                     node.header,
                     symlink,
-                    node_id.get().try_into().map_err(|e: std::num::TryFromIntError| {
+                    inodes.number(node_id).try_into().map_err(|e: std::num::TryFromIntError| {
                         BackhandError::NumericConversion(err_text!("symlink node id: {}", e))
                     })?,
                     inode_writer,
@@ -644,7 +757,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
                     filename,
                     node.header,
                     char,
-                    node_id.get().try_into().map_err(|e: std::num::TryFromIntError| {
+                    inodes.number(node_id).try_into().map_err(|e: std::num::TryFromIntError| {
                         BackhandError::NumericConversion(err_text!(
                             "character device node id: {}",
                             e
@@ -661,7 +774,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
                     filename,
                     node.header,
                     block,
-                    node_id.get().try_into().map_err(|e: std::num::TryFromIntError| {
+                    inodes.number(node_id).try_into().map_err(|e: std::num::TryFromIntError| {
                         BackhandError::NumericConversion(err_text!("block device node id: {}", e))
                     })?,
                     inode_writer,
@@ -674,7 +787,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
                 return Entry::named_pipe(
                     filename,
                     node.header,
-                    node_id.get().try_into().map_err(|e: std::num::TryFromIntError| {
+                    inodes.number(node_id).try_into().map_err(|e: std::num::TryFromIntError| {
                         BackhandError::NumericConversion(err_text!("named pipe node id: {}", e))
                     })?,
                     inode_writer,
@@ -687,7 +800,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
                 return Entry::socket(
                     filename,
                     node.header,
-                    node_id.get().try_into().map_err(|e: std::num::TryFromIntError| {
+                    inodes.number(node_id).try_into().map_err(|e: std::num::TryFromIntError| {
                         BackhandError::NumericConversion(err_text!("socket node id: {}", e))
                     })?,
                     inode_writer,
@@ -709,10 +822,10 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
                 child.fullpath.parent().map(|child| child == node.fullpath).unwrap_or(false)
             })
             .map(|(child_id, _child)| {
-                self.write_inode_dir(
+                self.write_node(
                     inode_writer,
                     dir_writer,
-                    node_id.get().try_into().map_err(|e: std::num::TryFromIntError| {
+                    inodes.number(node_id).try_into().map_err(|e: std::num::TryFromIntError| {
                         BackhandError::NumericConversion(err_text!(
                             "parent node id for directory: {}",
                             e
@@ -722,6 +835,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
                     superblock,
                     kind,
                     id_table,
+                    inodes,
                 )
             })
             .collect::<Result<_, _>>()?;
@@ -742,7 +856,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
         let entry = Entry::path(
             filename,
             node.header,
-            node_id.get().try_into().map_err(|e: std::num::TryFromIntError| {
+            inodes.number(node_id).try_into().map_err(|e: std::num::TryFromIntError| {
                 BackhandError::NumericConversion(err_text!("directory node id: {}", e))
             })?,
             children_num,
@@ -819,13 +933,18 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
         info!("Creating Inodes and Dirs");
         //trace!("TREE: {:#02x?}", &self.root);
         info!("Writing Data");
-        self.write_data(self.fs_compressor, self.block_size, &mut w, &mut data_writer)?;
+        let mut inodes = InodeTable::new(&self.root.nodes);
+        self.write_data(self.fs_compressor, self.block_size, &mut w, &mut data_writer, &inodes)?;
         info!("Writing Data Fragments");
         // Compress fragments and write
         data_writer.finalize(&mut w)?;
 
         info!("Writing Other stuff");
-        let root = self.write_inode_dir(
+        let inode_count =
+            inodes.links.len().try_into().map_err(|e: std::num::TryFromIntError| {
+                BackhandError::NumericConversion(err_text!("inode count: {}", e))
+            })?;
+        let root = self.write_node(
             &mut inode_writer,
             &mut dir_writer,
             0,
@@ -835,12 +954,10 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
             &superblock,
             &self.kind,
             &self.id_table,
+            &mut inodes,
         )?;
         superblock.root_inode = ((root.start as u64) << 16) | ((root.offset as u64) & 0xffff);
-        superblock.inode_count =
-            self.root.nodes.len().try_into().map_err(|e: std::num::TryFromIntError| {
-                BackhandError::NumericConversion(err_text!("inode count: {}", e))
-            })?;
+        superblock.inode_count = inode_count;
         superblock.block_size = self.block_size;
         superblock.block_log = self.block_log;
         superblock.mod_time = self.mod_time;
@@ -1133,5 +1250,90 @@ impl ExtraXz {
         self.level = Some(level);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod hardlink_tests {
+    use super::*;
+
+    const SMALL: usize = 10; // stored in a fragment
+    const LARGE: usize = 300_000; // stored in blocks
+
+    /// `a/1`, `b/2` and `c` are hard links, `d` is a separate file with the same data
+    fn image(size: usize) -> Vec<u8> {
+        let mut fs = FilesystemWriter::default();
+        let header = NodeHeader::new(0o755, 0, 0, 0);
+        fs.push_dir("a", header).unwrap();
+        fs.push_dir("b", header).unwrap();
+        for path in ["a/1", "b/2", "c", "d"] {
+            fs.push_file(Cursor::new(vec![7; size]), path, header).unwrap();
+        }
+        for node in &mut fs.root.nodes {
+            if ["1", "2", "c"].iter().any(|name| node.fullpath.ends_with(name)) {
+                node.inode_number = Some(500);
+            }
+        }
+        let mut out = Cursor::new(vec![]);
+        fs.write(&mut out).unwrap();
+        out.into_inner()
+    }
+
+    /// (file name, inode number, link count, data) of each file
+    fn files(image: &[u8]) -> Vec<(String, u32, u32, Vec<u8>)> {
+        let fs = FilesystemReader::from_reader(Cursor::new(image)).unwrap();
+        let mut out = vec![];
+        for node in fs.files() {
+            if let InnerNode::File(file) = &node.inner {
+                let mut data = vec![];
+                fs.file(file).reader().read_to_end(&mut data).unwrap();
+                let links = match file {
+                    crate::SquashfsFileReader::Basic(_) => 1,
+                    crate::SquashfsFileReader::Extended(file) => file.link_count,
+                };
+                let name = node.fullpath.file_name().unwrap().to_str().unwrap().to_string();
+                out.push((name, node.inode_number.unwrap(), links, data));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn links_share_an_inode() {
+        for size in [SMALL, LARGE] {
+            let first = image(size);
+            // once more, starting from an image that has the links
+            let fs = FilesystemReader::from_reader(Cursor::new(&first)).unwrap();
+            let mut second = Cursor::new(vec![]);
+            let mut writer = FilesystemWriter::from_fs_reader(&fs).unwrap();
+            let (superblock, _) = writer.write(&mut second).unwrap();
+            assert_eq!(superblock.inode_count, 5); // root, a, b, the shared file, d
+
+            for image in [&first, second.get_ref()] {
+                let f = files(image);
+                assert_eq!(f.iter().map(|f| f.2).collect::<Vec<_>>(), [3, 3, 3, 1]);
+                assert!(f[0].1 == f[1].1 && f[1].1 == f[2].1 && f[2].1 != f[3].1);
+                assert!(f.iter().all(|f| f.3 == vec![7; size]));
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_a_link_keeps_the_others() {
+        // the first and a later link of the group
+        for (path, index) in [("a/1", 0), ("c", 2)] {
+            let source = image(LARGE);
+            let fs = FilesystemReader::from_reader(Cursor::new(&source)).unwrap();
+            let mut writer = FilesystemWriter::from_fs_reader(&fs).unwrap();
+            writer.replace_file(path, Cursor::new(b"new")).unwrap();
+            let mut out = Cursor::new(vec![]);
+            writer.write(&mut out).unwrap();
+            for (i, (name, _, links, data)) in files(out.get_ref()).into_iter().enumerate() {
+                let expected = if i == index { b"new".to_vec() } else { vec![7; LARGE] };
+                assert!(data == expected, "{name}");
+                assert_eq!(links, if i == index || name == "d" { 1 } else { 2 }, "{name}");
+            }
+        }
     }
 }

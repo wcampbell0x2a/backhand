@@ -31,8 +31,8 @@ This is controlled from `unsquashfs-backhand` through the use of the `--kind` op
 | `le_v3_0_lzma`                         | ✓       |        | `v3_lzma`  |
 | `netgear_be_v3_0_lzma`                 | ✓       |        | `v3_lzma`  |
 | `netgear_be_v3_0_lzma_standard`        | ✓       |        | `v3_lzma`  |
-| `be_v3_0_lzma_swap`                    | ✓       |        | `v3_lzma`  |
-| `le_v3_0_lzma_swap`                    | ✓       |        | `v3_lzma`  |
+| `be_v3_1_lzma_swap`                    | ✓       |        | `v3_lzma`  |
+| `le_v3_1_lzma_swap`                    | ✓       |        | `v3_lzma`  |
 | `le_v3_0_lzma_swap_standard`           | ✓       |        | `v3_lzma`  |
 | `be_v3_0_lzma_swap_standard`           | ✓       |        | `v3_lzma`  |
 | `le_v4_0_lzma`                         | ✓       |        | `v4_lzma`  |
@@ -135,7 +135,9 @@ Options:
                                    auto-detect by trying all kinds [possible values: le_v4_0,
                                    be_v4_0, le_v3_0, be_v3_0, le_v3_0_lzma, be_v3_0_lzma,
                                    netgear_be_v3_0_lzma_standard, netgear_be_v3_0_lzma,
-                                   avm_be_v4_0]
+                                   le_v3_0_lzma_swap_standard, be_v3_0_lzma_swap_standard,
+                                   le_v3_1_lzma_swap, be_v3_1_lzma_swap, le_v4_0_lzma,
+                                   be_v4_0_lzma, avm_be_v4_0]
       --completions <COMPLETIONS>  Emit shell completion scripts [possible values: bash, elvish,
                                    fish, powershell, zsh]
       --quiet                      Silence all progress bar and RUST_LOG output

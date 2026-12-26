@@ -1253,7 +1253,7 @@ impl ExtraXz {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "any-xz"))]
 mod hardlink_tests {
     use super::*;
 

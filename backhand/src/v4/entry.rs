@@ -42,7 +42,7 @@ impl<'a> Entry<'a> {
         name: &'a OsStr,
         header: NodeHeader,
         inode: u32,
-        children_num: usize,
+        subdir_count: usize,
         parent_inode: u32,
         inode_writer: &mut MetadataWriter,
         file_size: usize,
@@ -67,10 +67,10 @@ impl<'a> Entry<'a> {
                 InodeId::ExtendedDirectory,
                 header,
                 InodeInner::ExtendedDirectory(ExtendedDirectory {
-                    link_count: 2 + u32::try_from(children_num).map_err(
+                    link_count: 2 + u32::try_from(subdir_count).map_err(
                         |e: std::num::TryFromIntError| {
                             BackhandError::NumericConversion(err_text!(
-                                "ExtendedDirectory link_count from children_num: {}",
+                                "ExtendedDirectory link_count from subdir_count: {}",
                                 e
                             ))
                         },
@@ -98,10 +98,10 @@ impl<'a> Entry<'a> {
                 header,
                 InodeInner::BasicDirectory(BasicDirectory {
                     block_index,
-                    link_count: 2 + u32::try_from(children_num).map_err(
+                    link_count: 2 + u32::try_from(subdir_count).map_err(
                         |e: std::num::TryFromIntError| {
                             BackhandError::NumericConversion(err_text!(
-                                "BasicDirectory link_count from children_num: {}",
+                                "BasicDirectory link_count from subdir_count: {}",
                                 e
                             ))
                         },

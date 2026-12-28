@@ -60,10 +60,32 @@ pub enum CompressionOptions {
 #[deku(endian = "endian", ctx = "endian: deku::ctx::Endian")]
 pub struct Gzip {
     pub compression_level: u32,
-    // A range from 9 ..= 15
-    pub window_size: u8,
+    /// Base-2 logarithm of the window size, in the range `8..=15`
+    pub window_size: u16,
     // TODO: enum
     pub strategies: u16,
+}
+
+#[cfg(feature = "gzip")]
+impl Gzip {
+    /// Create the zlib encoder state, or return an error if zlib does not support an option.
+    fn encoder_state(&self) -> Result<Compress, BackhandError> {
+        if self.compression_level > 9 {
+            error!("gzip compression level {} is not in 0..=9", self.compression_level);
+            return Err(BackhandError::InvalidCompressionOption);
+        }
+        let window_bits = match self.window_size {
+            // zlib changes 8 to 9, but flate2 panics on 8.
+            8 => 9,
+            9..=15 => self.window_size as u8,
+            _ => {
+                error!("gzip window size {} is not in 8..=15", self.window_size);
+                return Err(BackhandError::InvalidCompressionOption);
+            }
+        };
+        let level = Compression::new(self.compression_level);
+        Ok(Compress::new_with_window_bits(level, true, window_bits))
+    }
 }
 
 #[derive(Debug, DekuRead, DekuWrite, DekuSize, PartialEq, Eq, Clone, Copy)]
@@ -467,18 +489,15 @@ impl CompressionAction for DefaultCompressor {
             }
             #[cfg(feature = "gzip")]
             (Compressor::Gzip, option @ (Some(CompressionOptions::Gzip(_)) | None), _) => {
-                let (compression_level, window_size) = match option {
-                    None => (Compression::best(), 15), // 9 (best compression level)
-                    Some(CompressionOptions::Gzip(option)) => {
-                        (Compression::new(option.compression_level), option.window_size)
-                    }
+                let encoder_state = match option {
+                    None => Compress::new_with_window_bits(Compression::best(), true, 15),
+                    Some(CompressionOptions::Gzip(gzip)) => gzip.encoder_state()?,
                     Some(_) => unreachable!(),
                 };
-                let options = Compress::new_with_window_bits(compression_level, true, window_size);
 
                 // TODO(#8): Use strategies
 
-                let mut encoder = ZlibEncoder::new_with_compress(Cursor::new(bytes), options);
+                let mut encoder = ZlibEncoder::new_with_compress(Cursor::new(bytes), encoder_state);
                 let mut buf = vec![];
                 encoder.read_to_end(&mut buf)?;
                 Ok(buf)
@@ -554,6 +573,73 @@ impl CompressionAction for DefaultCompressor {
         }
 
         Ok(Some(w.into_inner()))
+    }
+}
+
+#[cfg(all(test, feature = "gzip"))]
+mod gzip_tests {
+    use super::*;
+    use crate::{FilesystemReader, FilesystemWriter, NodeHeader};
+
+    const BLOCK_SIZE: u32 = 0x20000;
+    const SUPERBLOCK_SIZE: usize = 96;
+    const OPTIONS: Gzip = Gzip { compression_level: 6, window_size: 14, strategies: 2 };
+
+    /// The options block that `mksquashfs -comp gzip -Xcompression-level 6 -Xwindow-size 14
+    /// -Xstrategy filtered` writes for [`OPTIONS`]
+    const MKSQUASHFS_BLOCK: [u8; 10] = [0x08, 0x80, 6, 0, 0, 0, 14, 0, 2, 0];
+
+    fn compress(data: &[u8], gzip: Gzip) -> Result<Vec<u8>, BackhandError> {
+        let options = Some(CompressionOptions::Gzip(gzip));
+        let compressor = FilesystemCompressor::new(Compressor::Gzip, options).unwrap();
+        DefaultCompressor.compress(data, compressor, BLOCK_SIZE)
+    }
+
+    #[test]
+    fn options_match_mksquashfs_and_round_trip() {
+        let options = Some(CompressionOptions::Gzip(OPTIONS));
+        let mut writer = FilesystemWriter::default();
+        writer.set_compressor(FilesystemCompressor::new(Compressor::Gzip, options).unwrap());
+        writer.push_file(Cursor::new(b"hello"), "a", NodeHeader::default()).unwrap();
+        let mut image = Cursor::new(vec![]);
+        writer.write(&mut image).unwrap();
+
+        let block = &image.get_ref()[SUPERBLOCK_SIZE..][..MKSQUASHFS_BLOCK.len()];
+        assert_eq!(block, MKSQUASHFS_BLOCK);
+
+        image.set_position(0);
+        let reader = FilesystemReader::from_reader(image).unwrap();
+        assert_eq!(reader.compression_options, options);
+    }
+
+    #[test]
+    fn round_trip_each_window_size() {
+        let data: Vec<u8> = (0..BLOCK_SIZE).map(|i| (i % 251) as u8 ^ (i / 4096) as u8).collect();
+        for window_size in 8..=15 {
+            let compressed = compress(&data, Gzip { window_size, ..OPTIONS }).unwrap();
+            let mut out = vec![];
+            DefaultCompressor.decompress(&compressed, &mut out, Compressor::Gzip).unwrap();
+            assert_eq!(out, data, "window size {window_size}");
+        }
+    }
+
+    #[test]
+    fn unsupported_options_are_errors() {
+        // 0x010f becomes the valid size 15 if it is truncated to 8 bits.
+        for window_size in [0, 7, 16, 0x010f, u16::MAX] {
+            let result = compress(b"hello", Gzip { window_size, ..OPTIONS });
+            assert!(
+                matches!(result, Err(BackhandError::InvalidCompressionOption)),
+                "window size {window_size}"
+            );
+        }
+        for compression_level in [10, u32::MAX] {
+            let result = compress(b"hello", Gzip { compression_level, ..OPTIONS });
+            assert!(
+                matches!(result, Err(BackhandError::InvalidCompressionOption)),
+                "compression level {compression_level}"
+            );
+        }
     }
 }
 

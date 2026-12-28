@@ -16,7 +16,6 @@ use crate::traits::types;
 use crate::v3::dir::Dir;
 use crate::v3::filesystem::node::{Node, NodeHeader, Nodes, SquashfsFileReader};
 use crate::v3::filesystem::reader::{FilesystemReader, V3Blocks};
-use crate::v3::id::Id;
 use crate::v3::inode::{Inode, InodeInner};
 use crate::v3::metadata;
 use crate::v3::reader::SquashFsReader;
@@ -209,7 +208,7 @@ impl<'b> SquashfsVersion<'b> for V3 {
 
         // check required fields
         if superblock.uid_start > total_length {
-            error!("corrupted or invalid xattr_table");
+            error!("corrupted or invalid uid_table");
             return Err(BackhandError::CorruptedOrInvalidSquashfs);
         }
         if superblock.inode_table_start > total_length {
@@ -308,15 +307,16 @@ impl<'b> SquashfsVersion<'b> for V3 {
         _compression_options: Option<()>,
     ) -> Result<FilesystemReader<'b>, BackhandError> {
         let fragments = Some(reader.fragments(superblock, &kind)?);
-        let uids = reader.uid(superblock, &kind)?;
-        let id_table = uids.into_iter().map(|uid| Id::new(uid.into())).collect();
+        let uid_table = reader.ids(superblock.uid_start, superblock.no_uids, &kind)?;
+        let gid_table = reader.ids(superblock.guid_start, superblock.no_guids, &kind)?;
         Ok(FilesystemReader {
             kind,
             block_size: superblock.block_size,
             block_log: superblock.block_log,
             compressor: None,
             mod_time: superblock.mkfs_time,
-            id_table,
+            uid_table,
+            gid_table,
             fragments,
             root: Nodes { nodes: vec![] },
             reader: Mutex::new(reader),
@@ -329,10 +329,8 @@ impl<'b> SquashfsVersion<'b> for V3 {
         path: PathBuf,
         inode: Inode,
     ) -> Result<Self::Node, BackhandError> {
-        // TODO: look up the ids of all nodes. Only the root has its real uid, the others get 0.
-        let is_root = path.parent().is_none();
-        let id_table = if is_root { filesystem.id_table.as_slice() } else { &[] };
-        let header = NodeHeader::from_inode(inode.header, id_table)?;
+        let header =
+            NodeHeader::from_inode(inode.header, &filesystem.uid_table, &filesystem.gid_table)?;
         Ok(Node { fullpath: path, header, inner: inode.inner.into() })
     }
 

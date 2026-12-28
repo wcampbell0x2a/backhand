@@ -6,6 +6,7 @@ use std::io::{BufRead, Cursor, SeekFrom, Write};
 use deku::prelude::*;
 
 use super::fragment::Fragment;
+use super::id::Id;
 use super::metadata::METADATA_MAXSIZE;
 use super::squashfs::SuperBlock;
 use super::{fragment, metadata};
@@ -38,28 +39,17 @@ pub trait SquashFsReader: BufReadSeek {
         )
     }
 
-    /// Parse UID Table
-    fn uid(&mut self, superblock: &SuperBlock, kind: &Kind) -> Result<Vec<u16>, BackhandError> {
-        let ptr = superblock.uid_start;
-        let count = superblock.no_uids as u64;
-        self.seek(SeekFrom::Start(ptr))?;
+    /// Parse the table of user or group ids at `position`
+    fn ids(&mut self, position: u64, count: u8, kind: &Kind) -> Result<Vec<Id>, BackhandError> {
+        self.seek(SeekFrom::Start(position))?;
+        let mut bytes = vec![0; usize::from(count) * Id::SIZE];
+        self.read_exact(&mut bytes)?;
 
-        // I wish self was Read here, but this works
-        let mut buf = vec![0u8; count as usize * core::mem::size_of::<u16>()];
-        self.read_exact(&mut buf)?;
-
-        let mut cursor = Cursor::new(buf);
+        let mut cursor = Cursor::new(bytes);
         let mut deku_reader = Reader::new(&mut cursor);
-        let mut table = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            let v = u16::from_reader_with_ctx(
-                &mut deku_reader,
-                (kind.inner.type_endian, kind.inner.bit_order.unwrap()),
-            )?;
-            table.push(v);
-        }
-
-        Ok(table)
+        (0..count)
+            .map(|_| Ok(Id::from_reader_with_ctx(&mut deku_reader, kind.inner.type_endian)?))
+            .collect()
     }
 
     /// Parse Fragment Lookup Table (specialized for Fragment context)

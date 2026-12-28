@@ -14,6 +14,9 @@ use super::reader::FilesystemReaderFile;
 use crate::error::BackhandError;
 use crate::v3::unix_string::OsStringExt;
 
+/// The `gid` of an inode that has the same group id as user id
+const GID_IS_UID: u16 = 255;
+
 /// File information for Node
 #[derive(Debug, PartialEq, Eq, Default, Clone, Copy)]
 pub struct NodeHeader {
@@ -32,21 +35,24 @@ impl NodeHeader {
 }
 
 impl NodeHeader {
-    pub fn from_inode(inode_header: InodeHeader, id_table: &[Id]) -> Result<Self, BackhandError> {
-        let uid = if (inode_header.uid as usize) < id_table.len() {
-            id_table[inode_header.uid as usize].num
+    pub fn from_inode(
+        inode_header: InodeHeader,
+        uid_table: &[Id],
+        gid_table: &[Id],
+    ) -> Result<Self, BackhandError> {
+        let uid =
+            uid_table.get(usize::from(inode_header.uid)).ok_or(BackhandError::InvalidIdTable)?;
+        let gid = if inode_header.gid == GID_IS_UID {
+            uid
         } else {
-            // Fallback to root uid for out-of-bounds values
-            0
+            gid_table.get(usize::from(inode_header.gid)).ok_or(BackhandError::InvalidIdTable)?
         };
-        // Handle case where gid might be out of bounds (v3 quirk)
-        let gid = if (inode_header.gid as usize) < id_table.len() {
-            id_table[inode_header.gid as usize].num
-        } else {
-            // Fallback to root gid for out-of-bounds values
-            0
-        };
-        Ok(Self { permissions: inode_header.permissions, uid, gid, mtime: inode_header.mtime })
+        Ok(Self {
+            permissions: inode_header.permissions,
+            uid: uid.num,
+            gid: gid.num,
+            mtime: inode_header.mtime,
+        })
     }
 }
 
@@ -275,5 +281,23 @@ impl<T> Nodes<T> {
         self.inner_children_of(node_index.get() - 1).unwrap_or(&[]).iter().enumerate().map(
             move |(index, node)| (NonZeroUsize::new(node_index.get() + index + 1).unwrap(), node),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_owner_of_inode() {
+        let owner = |uid, gid| {
+            let inode_header = InodeHeader { uid, gid, ..InodeHeader::default() };
+            NodeHeader::from_inode(inode_header, &[Id::new(0), Id::new(70_000)], &[Id::new(100)])
+        };
+
+        assert_eq!(owner(1, 0).unwrap(), NodeHeader::new(0, 70_000, 100, 0));
+        assert_eq!(owner(1, GID_IS_UID).unwrap(), NodeHeader::new(0, 70_000, 70_000, 0));
+        assert!(matches!(owner(2, 0), Err(BackhandError::InvalidIdTable)));
+        assert!(matches!(owner(0, 1), Err(BackhandError::InvalidIdTable)));
     }
 }

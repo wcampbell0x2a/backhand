@@ -92,8 +92,8 @@ pub struct FilesystemReader<'b> {
     /// Last modification time of the archive. Count seconds since 00:00, Jan 1st 1970 UTC (not counting leap seconds).
     /// This is unsigned, so it expires in the year 2106 (as opposed to 2038).
     pub mod_time: u32,
-    /// ID's stored for gui(s) and uid(s)
-    pub id_table: Vec<Id>,
+    pub uid_table: Vec<Id>,
+    pub gid_table: Vec<Id>,
     /// Fragments Lookup Table
     pub fragments: Option<Vec<Fragment>>,
     /// All files and directories in filesystem

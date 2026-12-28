@@ -111,10 +111,10 @@ pub enum InodeInner {
 pub struct InodeHeader {
     #[deku(bits = "12")]
     pub permissions: u16,
-    /// index into id table
+    /// index into uid table
     #[deku(bits = "8")]
     pub uid: u16,
-    /// index into id table
+    /// index into gid table, or 255 if the group id is the same as the user id
     #[deku(bits = "8")]
     pub gid: u16,
     pub mtime: u32,

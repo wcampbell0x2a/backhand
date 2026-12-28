@@ -130,6 +130,17 @@ fn test_v3_lookup() {
 }
 
 #[test]
+fn test_v3_owner() {
+    common::download_asset("v3_be");
+    let file = BufReader::new(File::open("test-assets/test_v3_be/squashfs_v3_be.bin").unwrap());
+    let kind = Kind::from_const(BE_V3_0).unwrap();
+    let filesystem = FilesystemReader::from_reader_with_offset_and_kind(file, 0, kind).unwrap();
+    let owners: Vec<_> =
+        filesystem.files().map(|node| (node.header.uid, node.header.gid)).collect();
+    assert_eq!(owners, [(1000, 1000); 3]);
+}
+
+#[test]
 fn test_v3_default_kind() {
     common::download_asset("v3_le_more");
     let file = BufReader::new(File::open("test-assets/test_v3_more/test_v3.sqfs").unwrap());

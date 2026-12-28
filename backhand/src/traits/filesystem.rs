@@ -120,17 +120,17 @@ impl BackhandSquashfsFileReader {
     }
 }
 
-impl From<&crate::v4::filesystem::node::SquashfsFileReader> for BackhandSquashfsFileReader {
-    fn from(v4_file: &crate::v4::filesystem::node::SquashfsFileReader) -> Self {
+impl From<&crate::v4::filesystem::node::FileInode> for BackhandSquashfsFileReader {
+    fn from(v4_file: &crate::v4::filesystem::node::FileInode) -> Self {
         match v4_file {
-            crate::v4::filesystem::node::SquashfsFileReader::Basic(basic) => Self::Basic {
+            crate::v4::filesystem::node::FileInode::Basic(basic) => Self::Basic {
                 blocks_start: basic.blocks_start.into(),
                 frag_index: basic.frag_index,
                 block_offset: basic.block_offset,
                 file_size: basic.file_size,
                 block_sizes: basic.block_sizes.iter().map(|&ds| ds.into()).collect(),
             },
-            crate::v4::filesystem::node::SquashfsFileReader::Extended(extended) => Self::Extended {
+            crate::v4::filesystem::node::FileInode::Extended(extended) => Self::Extended {
                 blocks_start: extended.blocks_start,
                 frag_index: extended.frag_index,
                 block_offset: extended.block_offset,
@@ -145,17 +145,17 @@ impl From<&crate::v4::filesystem::node::SquashfsFileReader> for BackhandSquashfs
 }
 
 #[cfg(feature = "v3")]
-impl From<&crate::v3::filesystem::node::SquashfsFileReader> for BackhandSquashfsFileReader {
-    fn from(v3_file: &crate::v3::filesystem::node::SquashfsFileReader) -> Self {
+impl From<&crate::v3::filesystem::node::FileInode> for BackhandSquashfsFileReader {
+    fn from(v3_file: &crate::v3::filesystem::node::FileInode) -> Self {
         match v3_file {
-            crate::v3::filesystem::node::SquashfsFileReader::Basic(basic) => Self::Basic {
+            crate::v3::filesystem::node::FileInode::Basic(basic) => Self::Basic {
                 blocks_start: basic.blocks_start,
                 frag_index: basic.frag,
                 block_offset: basic.block_offset,
                 file_size: basic.file_size,
                 block_sizes: basic.block_sizes.iter().map(|&ds| ds.into()).collect(),
             },
-            crate::v3::filesystem::node::SquashfsFileReader::Extended(extended) => Self::Extended {
+            crate::v3::filesystem::node::FileInode::Extended(extended) => Self::Extended {
                 blocks_start: extended.blocks_start,
                 frag_index: extended.frag_index,
                 block_offset: extended.block_offset,
@@ -169,13 +169,11 @@ impl From<&crate::v3::filesystem::node::SquashfsFileReader> for BackhandSquashfs
     }
 }
 
-impl From<&crate::v4::filesystem::node::Node<crate::v4::filesystem::node::SquashfsFileReader>>
+impl From<&crate::v4::filesystem::node::Node<crate::v4::filesystem::node::FileInode>>
     for BackhandNode
 {
     fn from(
-        v4_node: &crate::v4::filesystem::node::Node<
-            crate::v4::filesystem::node::SquashfsFileReader,
-        >,
+        v4_node: &crate::v4::filesystem::node::Node<crate::v4::filesystem::node::FileInode>,
     ) -> Self {
         let inner = match &v4_node.inner {
             crate::v4::filesystem::node::InnerNode::File(file) => {
@@ -199,13 +197,11 @@ impl From<&crate::v4::filesystem::node::Node<crate::v4::filesystem::node::Squash
 }
 
 #[cfg(feature = "v3")]
-impl From<&crate::v3::filesystem::node::Node<crate::v3::filesystem::node::SquashfsFileReader>>
+impl From<&crate::v3::filesystem::node::Node<crate::v3::filesystem::node::FileInode>>
     for BackhandNode
 {
     fn from(
-        v3_node: &crate::v3::filesystem::node::Node<
-            crate::v3::filesystem::node::SquashfsFileReader,
-        >,
+        v3_node: &crate::v3::filesystem::node::Node<crate::v3::filesystem::node::FileInode>,
     ) -> Self {
         let inner = match &v3_node.inner {
             crate::v3::filesystem::node::InnerNode::File(file) => {
@@ -263,7 +259,7 @@ pub trait FilesystemReaderTrait: Send + Sync {
 
 impl BackhandSquashfsFileReader {
     /// Convert back into the v4 file inode the v4 reader expects
-    fn to_v4_file(&self) -> Result<crate::v4::filesystem::node::SquashfsFileReader, BackhandError> {
+    fn to_v4_file(&self) -> Result<crate::v4::filesystem::node::FileInode, BackhandError> {
         Ok(match self {
             BackhandSquashfsFileReader::Basic {
                 blocks_start,
@@ -271,17 +267,15 @@ impl BackhandSquashfsFileReader {
                 block_offset,
                 file_size,
                 block_sizes,
-            } => crate::v4::filesystem::node::SquashfsFileReader::Basic(
-                crate::v4::inode::BasicFile {
-                    blocks_start: (*blocks_start).try_into().map_err(|e| {
-                        BackhandError::NumericConversion(err_text!("BasicFile blocks_start: {}", e))
-                    })?,
-                    frag_index: *frag_index,
-                    block_offset: *block_offset,
-                    file_size: *file_size,
-                    block_sizes: block_sizes.iter().map(|&ds| ds.to_v4_datasize()).collect(),
-                },
-            ),
+            } => crate::v4::filesystem::node::FileInode::Basic(crate::v4::inode::BasicFile {
+                blocks_start: (*blocks_start).try_into().map_err(|e| {
+                    BackhandError::NumericConversion(err_text!("BasicFile blocks_start: {}", e))
+                })?,
+                frag_index: *frag_index,
+                block_offset: *block_offset,
+                file_size: *file_size,
+                block_sizes: block_sizes.iter().map(|&ds| ds.to_v4_datasize()).collect(),
+            }),
             BackhandSquashfsFileReader::Extended {
                 blocks_start,
                 frag_index,
@@ -291,18 +285,16 @@ impl BackhandSquashfsFileReader {
                 link_count,
                 xattr_index,
                 block_sizes,
-            } => crate::v4::filesystem::node::SquashfsFileReader::Extended(
-                crate::v4::inode::ExtendedFile {
-                    blocks_start: *blocks_start,
-                    frag_index: *frag_index,
-                    block_offset: *block_offset,
-                    file_size: *file_size,
-                    sparse: *sparse,
-                    link_count: *link_count,
-                    xattr_index: *xattr_index,
-                    block_sizes: block_sizes.iter().map(|&ds| ds.to_v4_datasize()).collect(),
-                },
-            ),
+            } => crate::v4::filesystem::node::FileInode::Extended(crate::v4::inode::ExtendedFile {
+                blocks_start: *blocks_start,
+                frag_index: *frag_index,
+                block_offset: *block_offset,
+                file_size: *file_size,
+                sparse: *sparse,
+                link_count: *link_count,
+                xattr_index: *xattr_index,
+                block_sizes: block_sizes.iter().map(|&ds| ds.to_v4_datasize()).collect(),
+            }),
         })
     }
 }
@@ -336,7 +328,7 @@ impl BackhandSquashfsFileReader {
     /// Convert back into the v3 file inode the v3 reader expects
     ///
     /// v3 has no sparse or xattr fields, so those are dropped.
-    fn to_v3_file(&self) -> crate::v3::filesystem::node::SquashfsFileReader {
+    fn to_v3_file(&self) -> crate::v3::filesystem::node::FileInode {
         match self {
             BackhandSquashfsFileReader::Basic {
                 blocks_start,
@@ -344,15 +336,13 @@ impl BackhandSquashfsFileReader {
                 block_offset,
                 file_size,
                 block_sizes,
-            } => crate::v3::filesystem::node::SquashfsFileReader::Basic(
-                crate::v3::inode::BasicFile {
-                    blocks_start: *blocks_start,
-                    frag: *frag_index,
-                    block_offset: *block_offset,
-                    file_size: *file_size,
-                    block_sizes: block_sizes.iter().map(|&ds| ds.to_v3_datasize()).collect(),
-                },
-            ),
+            } => crate::v3::filesystem::node::FileInode::Basic(crate::v3::inode::BasicFile {
+                blocks_start: *blocks_start,
+                frag: *frag_index,
+                block_offset: *block_offset,
+                file_size: *file_size,
+                block_sizes: block_sizes.iter().map(|&ds| ds.to_v3_datasize()).collect(),
+            }),
             BackhandSquashfsFileReader::Extended {
                 blocks_start,
                 frag_index,
@@ -361,16 +351,14 @@ impl BackhandSquashfsFileReader {
                 link_count,
                 block_sizes,
                 ..
-            } => crate::v3::filesystem::node::SquashfsFileReader::Extended(
-                crate::v3::inode::ExtendedFile {
-                    blocks_start: *blocks_start,
-                    frag_index: *frag_index,
-                    block_offset: *block_offset,
-                    file_size: *file_size,
-                    link_count: *link_count,
-                    block_sizes: block_sizes.iter().map(|&ds| ds.to_v3_datasize()).collect(),
-                },
-            ),
+            } => crate::v3::filesystem::node::FileInode::Extended(crate::v3::inode::ExtendedFile {
+                blocks_start: *blocks_start,
+                frag_index: *frag_index,
+                block_offset: *block_offset,
+                file_size: *file_size,
+                link_count: *link_count,
+                block_sizes: block_sizes.iter().map(|&ds| ds.to_v3_datasize()).collect(),
+            }),
         }
     }
 }

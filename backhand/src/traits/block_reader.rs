@@ -107,22 +107,22 @@ pub struct RawDataBlock {
     pub(crate) uncompressed: bool,
 }
 
-/// A handle to one file within a filesystem, from which its data can be read
-pub struct FilesystemReaderFile<'a, 'b: 'a, V: BlockReaderVersion<'b>> {
+/// The inode of a file and the filesystem that it is in, to read the data of the file
+pub struct FileHandle<'a, 'b: 'a, V: BlockReaderVersion<'b>> {
     pub(crate) system: &'a V::System,
     pub(crate) file: &'a V::File,
 }
 
 // Derived `Copy`/`Clone` would demand `V: Copy`, which the marker types need not be.
-impl<'b, V: BlockReaderVersion<'b>> Clone for FilesystemReaderFile<'_, 'b, V> {
+impl<'b, V: BlockReaderVersion<'b>> Clone for FileHandle<'_, 'b, V> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<'b, V: BlockReaderVersion<'b>> Copy for FilesystemReaderFile<'_, 'b, V> {}
+impl<'b, V: BlockReaderVersion<'b>> Copy for FileHandle<'_, 'b, V> {}
 
-impl<'a, 'b, V: BlockReaderVersion<'b>> FilesystemReaderFile<'a, 'b, V> {
+impl<'a, 'b, V: BlockReaderVersion<'b>> FileHandle<'a, 'b, V> {
     pub fn new(system: &'a V::System, file: &'a V::File) -> Self {
         Self { system, file }
     }
@@ -136,7 +136,7 @@ impl<'a, 'b, V: BlockReaderVersion<'b>> FilesystemReaderFile<'a, 'b, V> {
     }
 }
 
-impl<'a, 'b, V: BlockReaderVersion<'b>> IntoIterator for FilesystemReaderFile<'a, 'b, V> {
+impl<'a, 'b, V: BlockReaderVersion<'b>> IntoIterator for FileHandle<'a, 'b, V> {
     type IntoIter = BlockIterator<'a, 'b, V>;
     type Item = BlockFragment<'a, 'b, V>;
 

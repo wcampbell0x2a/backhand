@@ -17,7 +17,7 @@ fn directories(image: &[u8]) -> BTreeMap<PathBuf, (u32, bool)> {
     let reader = FilesystemReader::from_reader(Cursor::new(image.to_vec())).unwrap();
     let mut directories = BTreeMap::new();
     for node in reader.files() {
-        let links = match &squashfs.inodes[&node.inode_number.unwrap()].inner {
+        let links = match &squashfs.inode(&node.fullpath).unwrap().inner {
             InodeInner::BasicDirectory(dir) => (dir.link_count, false),
             InodeInner::ExtendedDirectory(dir) => (dir.link_count, true),
             _ => continue,

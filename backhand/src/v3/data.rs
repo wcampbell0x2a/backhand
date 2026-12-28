@@ -113,11 +113,3 @@ impl From<DataSizeV3> for DataSize {
         DataSize::new(v3.size(), v3.uncompressed())
     }
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Added {
-    // Only Data was added
-    Data { blocks_start: u32, block_sizes: Vec<DataSize> },
-    // Only Fragment was added
-    Fragment { frag_index: u32, block_offset: u32 },
-}

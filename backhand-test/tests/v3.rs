@@ -99,6 +99,55 @@ fn test_v3_netgear() {
 }
 
 #[test]
+#[cfg(feature = "v3_lzma")]
+fn test_v3_lookup() {
+    use backhand::kind::NETGEAR_BE_V3_0_LZMA_STANDARD;
+    use backhand::v3::filesystem::node::{
+        InnerNode, NodeHeader, SquashfsBlockDevice, SquashfsCharacterDevice, SquashfsDir,
+        SquashfsSymlink,
+    };
+    use backhand::v3::squashfs::Squashfs;
+
+    common::download_asset("v3_netgear");
+    let file = BufReader::new(File::open("test-assets/test_v3_netgear/netgear_v3.sqsh").unwrap());
+    let kind = Kind::from_const(NETGEAR_BE_V3_0_LZMA_STANDARD).unwrap();
+    let squashfs = Squashfs::from_reader_with_offset_and_kind(file, 0, kind).unwrap();
+
+    let block_device = SquashfsBlockDevice { device_number: 7936 };
+    let character_device = SquashfsCharacterDevice { device_number: 1281 };
+    let symlink = SquashfsSymlink { link: "busybox".into() };
+    let expected = [
+        ("/dev/mtdblock0", 0o666, 1327038342, InnerNode::BlockDevice(block_device)),
+        ("/dev/console", 0o666, 1327038342, InnerNode::CharacterDevice(character_device)),
+        ("/bin/addgroup", 0o777, 1327037049, InnerNode::Symlink(symlink)),
+        ("/bin", 0o755, 1327037050, InnerNode::Dir(SquashfsDir::default())),
+    ];
+    for (path, permissions, mtime, inner) in expected {
+        let node = squashfs.open(path).unwrap();
+        assert_eq!(node.header, NodeHeader::new(permissions, 0, 0, mtime), "{path}");
+        assert_eq!(node.inner, inner, "{path}");
+    }
+}
+
+#[test]
+fn test_v3_owner() {
+    common::download_asset("v3_be");
+    let file = BufReader::new(File::open("test-assets/test_v3_be/squashfs_v3_be.bin").unwrap());
+    let kind = Kind::from_const(BE_V3_0).unwrap();
+    let filesystem = FilesystemReader::from_reader_with_offset_and_kind(file, 0, kind).unwrap();
+    let owners: Vec<_> =
+        filesystem.files().map(|node| (node.header.uid, node.header.gid)).collect();
+    assert_eq!(owners, [(1000, 1000); 3]);
+}
+
+#[test]
+fn test_v3_default_kind() {
+    common::download_asset("v3_le_more");
+    let file = BufReader::new(File::open("test-assets/test_v3_more/test_v3.sqfs").unwrap());
+    assert_eq!(FilesystemReader::from_reader(file).unwrap().files().count(), 9);
+}
+
+#[test]
 #[cfg(feature = "v3")]
 fn test_v3_more_deep_directory_structure() {
     use backhand::kind::LE_V3_0;

@@ -1,6 +1,7 @@
 use core::fmt;
 use core::num::NonZeroUsize;
 use no_std_io2::io::Read;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -9,8 +10,9 @@ use std::sync::{Arc, Mutex};
 use crate::error::BackhandError;
 use crate::v4::data::Added;
 use crate::v4::filesystem::normalize_squashfs_path;
-use crate::v4::inode::{BasicFile, ExtendedFile, InodeHeader};
-use crate::{DataSize, FilesystemReaderFile, Id};
+use crate::v4::inode::{BasicFile, ExtendedFile, InodeHeader, InodeInner};
+use crate::v4::unix_string::OsStringExt;
+use crate::{DataSize, FileHandle, Id};
 
 /// File information for Node
 #[derive(Debug, PartialEq, Eq, Default, Clone, Copy)]
@@ -85,7 +87,7 @@ impl<T> Node<T> {
 /// Filesystem node
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InnerNode<T> {
-    /// Either [`SquashfsFileReader`] or [`SquashfsFileWriter`]
+    /// Either [`FileInode`] or [`FileSource`]
     File(T),
     Symlink(SquashfsSymlink),
     Dir(SquashfsDir),
@@ -95,54 +97,80 @@ pub enum InnerNode<T> {
     Socket,
 }
 
-/// Unread file for filesystem
+impl From<InodeInner> for InnerNode<FileInode> {
+    fn from(inode: InodeInner) -> Self {
+        let symlink = |target_path| {
+            Self::Symlink(SquashfsSymlink { link: OsString::from_vec(target_path).into() })
+        };
+        let character_device =
+            |device_number| Self::CharacterDevice(SquashfsCharacterDevice { device_number });
+        let block_device = |device_number| Self::BlockDevice(SquashfsBlockDevice { device_number });
+        match inode {
+            InodeInner::BasicDirectory(_) | InodeInner::ExtendedDirectory(_) => {
+                Self::Dir(SquashfsDir::default())
+            }
+            InodeInner::BasicFile(file) => Self::File(FileInode::Basic(file)),
+            InodeInner::ExtendedFile(file) => Self::File(FileInode::Extended(file)),
+            InodeInner::BasicSymlink(inode) => symlink(inode.target_path),
+            InodeInner::ExtendedSymlink(inode) => symlink(inode.target_path),
+            InodeInner::BasicCharacterDevice(inode) => character_device(inode.device_number),
+            InodeInner::ExtendedCharacterDevice(inode) => character_device(inode.device_number),
+            InodeInner::BasicBlockDevice(inode) => block_device(inode.device_number),
+            InodeInner::ExtendedBlockDevice(inode) => block_device(inode.device_number),
+            InodeInner::BasicNamedPipe(_) | InodeInner::ExtendedNamedPipe(_) => Self::NamedPipe,
+            InodeInner::BasicSocket(_) | InodeInner::ExtendedSocket(_) => Self::Socket,
+        }
+    }
+}
+
+/// Inode of a file, which says where its data is in the image
 #[derive(Debug, PartialEq, Eq, Clone)]
-pub enum SquashfsFileReader {
+pub enum FileInode {
     Basic(BasicFile),
     Extended(ExtendedFile),
 }
 
-impl SquashfsFileReader {
+impl FileInode {
     pub fn file_len(&self) -> usize {
         match self {
-            SquashfsFileReader::Basic(basic) => basic.file_size as usize,
-            SquashfsFileReader::Extended(extended) => extended.file_size as usize,
+            FileInode::Basic(basic) => basic.file_size as usize,
+            FileInode::Extended(extended) => extended.file_size as usize,
         }
     }
 
     pub fn frag_index(&self) -> usize {
         match self {
-            SquashfsFileReader::Basic(basic) => basic.frag_index as usize,
-            SquashfsFileReader::Extended(extended) => extended.frag_index as usize,
+            FileInode::Basic(basic) => basic.frag_index as usize,
+            FileInode::Extended(extended) => extended.frag_index as usize,
         }
     }
 
     pub fn block_sizes(&self) -> &[DataSize] {
         match self {
-            SquashfsFileReader::Basic(basic) => &basic.block_sizes,
-            SquashfsFileReader::Extended(extended) => &extended.block_sizes,
+            FileInode::Basic(basic) => &basic.block_sizes,
+            FileInode::Extended(extended) => &extended.block_sizes,
         }
     }
 
     /// Bytes of the file stored as holes. A basic inode has no such field, thus 0.
     pub fn sparse(&self) -> u64 {
         match self {
-            SquashfsFileReader::Basic(_) => 0,
-            SquashfsFileReader::Extended(extended) => extended.sparse,
+            FileInode::Basic(_) => 0,
+            FileInode::Extended(extended) => extended.sparse,
         }
     }
 
     pub fn blocks_start(&self) -> u64 {
         match self {
-            SquashfsFileReader::Basic(basic) => basic.blocks_start as u64,
-            SquashfsFileReader::Extended(extended) => extended.blocks_start,
+            FileInode::Basic(basic) => basic.blocks_start as u64,
+            FileInode::Extended(extended) => extended.blocks_start,
         }
     }
 
     pub fn block_offset(&self) -> u32 {
         match self {
-            SquashfsFileReader::Basic(basic) => basic.block_offset,
-            SquashfsFileReader::Extended(extended) => extended.block_offset,
+            FileInode::Basic(basic) => basic.block_offset,
+            FileInode::Extended(extended) => extended.block_offset,
         }
     }
 }
@@ -173,20 +201,20 @@ impl LazyFile {
     }
 }
 
-/// Read file from other SquashfsFile or an user file
-pub enum SquashfsFileWriter<'a, 'b, 'c> {
+/// Where the data of a file comes from when the image is written
+pub enum FileSource<'a, 'b, 'c> {
     UserDefined(Arc<Mutex<dyn Read + 'c>>),
     /// File on disk, opened only when the image is written
     LazyFile(LazyFile),
-    SquashfsFile(FilesystemReaderFile<'a, 'b>),
+    SquashfsFile(FileHandle<'a, 'b>),
     /// File of the given size that consists entirely of a hole: no data is read or written
     Hole(u64),
     Consumed(usize, Added),
 }
 
-impl fmt::Debug for SquashfsFileWriter<'_, '_, '_> {
+impl fmt::Debug for FileSource<'_, '_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FileWriter").finish()
+        f.debug_struct("FileSource").finish()
     }
 }
 

@@ -1,16 +1,16 @@
-use core::fmt;
 use core::num::NonZeroUsize;
-use no_std_io2::io::Read;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
-use super::super::data::Added;
 use super::super::data::DataSize;
 use super::super::id::Id;
-use super::super::inode::{BasicFile, ExtendedFile, InodeHeader};
+use super::super::inode::{BasicFile, ExtendedFile, InodeHeader, InodeInner};
 use super::normalize_squashfs_path;
-use super::reader::FilesystemReaderFile;
 use crate::error::BackhandError;
+use crate::v4::unix_string::OsStringExt;
+
+/// The `gid` of an inode that has the same group id as user id
+const GID_IS_UID: u16 = 255;
 
 /// File information for Node
 #[derive(Debug, PartialEq, Eq, Default, Clone, Copy)]
@@ -30,21 +30,24 @@ impl NodeHeader {
 }
 
 impl NodeHeader {
-    pub fn from_inode(inode_header: InodeHeader, id_table: &[Id]) -> Result<Self, BackhandError> {
-        let uid = if (inode_header.uid as usize) < id_table.len() {
-            id_table[inode_header.uid as usize].num
+    pub fn from_inode(
+        inode_header: InodeHeader,
+        uid_table: &[Id],
+        gid_table: &[Id],
+    ) -> Result<Self, BackhandError> {
+        let uid =
+            uid_table.get(usize::from(inode_header.uid)).ok_or(BackhandError::InvalidIdTable)?;
+        let gid = if inode_header.gid == GID_IS_UID {
+            uid
         } else {
-            // Fallback to root uid for out-of-bounds values
-            0
+            gid_table.get(usize::from(inode_header.gid)).ok_or(BackhandError::InvalidIdTable)?
         };
-        // Handle case where gid might be out of bounds (v3 quirk)
-        let gid = if (inode_header.gid as usize) < id_table.len() {
-            id_table[inode_header.gid as usize].num
-        } else {
-            // Fallback to root gid for out-of-bounds values
-            0
-        };
-        Ok(Self { permissions: inode_header.permissions, uid, gid, mtime: inode_header.mtime })
+        Ok(Self {
+            permissions: inode_header.permissions,
+            uid: uid.num,
+            gid: gid.num,
+            mtime: inode_header.mtime,
+        })
     }
 }
 
@@ -84,7 +87,6 @@ impl<T> Node<T> {
 /// Filesystem node
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InnerNode<T> {
-    /// Either [`SquashfsFileReader`] or [`SquashfsFileWriter`]
     File(T),
     Symlink(SquashfsSymlink),
     Dir(SquashfsDir),
@@ -94,60 +96,73 @@ pub enum InnerNode<T> {
     Socket,
 }
 
-/// Unread file for filesystem
+impl From<InodeInner> for InnerNode<FileInode> {
+    fn from(inode: InodeInner) -> Self {
+        let symlink = |target_path| {
+            Self::Symlink(SquashfsSymlink { link: OsString::from_vec(target_path).into() })
+        };
+        let character_device =
+            |device_number| Self::CharacterDevice(SquashfsCharacterDevice { device_number });
+        let block_device = |device_number| Self::BlockDevice(SquashfsBlockDevice { device_number });
+        match inode {
+            InodeInner::BasicDirectory(_) | InodeInner::ExtendedDirectory(_) => {
+                Self::Dir(SquashfsDir::default())
+            }
+            InodeInner::BasicFile(file) => Self::File(FileInode::Basic(file)),
+            InodeInner::ExtendedFile(file) => Self::File(FileInode::Extended(file)),
+            InodeInner::BasicSymlink(inode) => symlink(inode.target_path),
+            InodeInner::ExtendedSymlink(inode) => symlink(inode.target_path),
+            InodeInner::BasicCharacterDevice(inode) => character_device(inode.device_number),
+            InodeInner::ExtendedCharacterDevice(inode) => character_device(inode.device_number),
+            InodeInner::BasicBlockDevice(inode) => block_device(inode.device_number),
+            InodeInner::ExtendedBlockDevice(inode) => block_device(inode.device_number),
+            InodeInner::BasicNamedPipe(_) | InodeInner::ExtendedNamedPipe(_) => Self::NamedPipe,
+            InodeInner::BasicSocket(_) | InodeInner::ExtendedSocket(_) => Self::Socket,
+        }
+    }
+}
+
+/// Inode of a file, which says where its data is in the image
 #[derive(Debug, PartialEq, Eq, Clone)]
-pub enum SquashfsFileReader {
+pub enum FileInode {
     Basic(BasicFile),
     Extended(ExtendedFile),
 }
 
-impl SquashfsFileReader {
+impl FileInode {
     pub fn file_len(&self) -> usize {
         match self {
-            SquashfsFileReader::Basic(basic) => basic.file_size as usize,
-            SquashfsFileReader::Extended(extended) => extended.file_size as usize,
+            FileInode::Basic(basic) => basic.file_size as usize,
+            FileInode::Extended(extended) => extended.file_size as usize,
         }
     }
 
     pub fn frag_index(&self) -> usize {
         match self {
-            SquashfsFileReader::Basic(basic) => basic.frag as usize,
-            SquashfsFileReader::Extended(extended) => extended.frag_index as usize,
+            FileInode::Basic(basic) => basic.frag as usize,
+            FileInode::Extended(extended) => extended.frag_index as usize,
         }
     }
 
     pub fn block_sizes(&self) -> &[DataSize] {
         match self {
-            SquashfsFileReader::Basic(basic) => &basic.block_sizes,
-            SquashfsFileReader::Extended(extended) => &extended.block_sizes,
+            FileInode::Basic(basic) => &basic.block_sizes,
+            FileInode::Extended(extended) => &extended.block_sizes,
         }
     }
 
     pub fn blocks_start(&self) -> u64 {
         match self {
-            SquashfsFileReader::Basic(basic) => basic.blocks_start,
-            SquashfsFileReader::Extended(extended) => extended.blocks_start,
+            FileInode::Basic(basic) => basic.blocks_start,
+            FileInode::Extended(extended) => extended.blocks_start,
         }
     }
 
     pub fn block_offset(&self) -> u32 {
         match self {
-            SquashfsFileReader::Basic(basic) => basic.block_offset,
-            SquashfsFileReader::Extended(extended) => extended.block_offset,
+            FileInode::Basic(basic) => basic.block_offset,
+            FileInode::Extended(extended) => extended.block_offset,
         }
-    }
-}
-
-/// Read file from other SquashfsFile or an user file
-pub enum SquashfsFileWriter<'a, 'b, 'c> {
-    UserDefined(Arc<Mutex<dyn Read + 'c>>),
-    SquashfsFile(FilesystemReaderFile<'a, 'b>),
-    Consumed(usize, Added),
-}
-
-impl fmt::Debug for SquashfsFileWriter<'_, '_, '_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FileWriter").finish()
     }
 }
 
@@ -247,5 +262,23 @@ impl<T> Nodes<T> {
         self.inner_children_of(node_index.get() - 1).unwrap_or(&[]).iter().enumerate().map(
             move |(index, node)| (NonZeroUsize::new(node_index.get() + index + 1).unwrap(), node),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_owner_of_inode() {
+        let owner = |uid, gid| {
+            let inode_header = InodeHeader { uid, gid, ..InodeHeader::default() };
+            NodeHeader::from_inode(inode_header, &[Id::new(0), Id::new(70_000)], &[Id::new(100)])
+        };
+
+        assert_eq!(owner(1, 0).unwrap(), NodeHeader::new(0, 70_000, 100, 0));
+        assert_eq!(owner(1, GID_IS_UID).unwrap(), NodeHeader::new(0, 70_000, 70_000, 0));
+        assert!(matches!(owner(2, 0), Err(BackhandError::InvalidIdTable)));
+        assert!(matches!(owner(0, 1), Err(BackhandError::InvalidIdTable)));
     }
 }

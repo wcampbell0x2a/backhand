@@ -44,13 +44,13 @@ fn issue_363() {
 #[test]
 #[cfg(feature = "any-xz")]
 fn issue_803() {
-    use backhand::{FilesystemReader, FilesystemWriter, InnerNode, SquashfsFileReader};
+    use backhand::{FileInode, FilesystemReader, FilesystemWriter, InnerNode};
     use std::io::Cursor;
 
     fn assert_no_fragment(image: &[u8]) {
         let reader = FilesystemReader::from_reader(Cursor::new(image)).unwrap();
         let node = reader.files().find(|node| node.fullpath.ends_with("empty")).unwrap();
-        let InnerNode::File(SquashfsFileReader::Basic(file)) = &node.inner else {
+        let InnerNode::File(FileInode::Basic(file)) = &node.inner else {
             panic!("expected a basic file: {:?}", node.inner);
         };
         assert_eq!(file.file_size, 0);

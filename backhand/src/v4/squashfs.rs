@@ -1,29 +1,24 @@
 //! Read from on-disk image
 
-use no_std_io2::io::Seek;
-use std::ffi::OsString;
-use std::io::{Cursor, SeekFrom};
+use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use deku::prelude::*;
-use solana_nohash_hasher::{IntMap, IntSet};
 
 use crate::error::BackhandError;
-use crate::kinds::{Kind, LE_V4_0};
+use crate::kinds::{InnerKind, Kind, LE_V4_0};
+use crate::traits::squashfs::{
+    DirLocation, GenericSquashfs, InodeRef, ListingEntry, RepeatedDir, SquashfsVersion, Tables,
+};
+use crate::traits::types;
 use crate::v4::compressor::{CompressionOptions, Compressor};
 use crate::v4::dir::Dir;
-use crate::v4::filesystem::node::{InnerNode, Nodes};
-use crate::v4::fragment::Fragment;
-use crate::v4::inode::{Inode, InodeId, InodeInner};
+use crate::v4::filesystem::node::{FileInode, Node, NodeHeader, Nodes};
+use crate::v4::filesystem::reader::{FilesystemReader, V4Blocks};
+use crate::v4::inode::{Inode, InodeInner};
 use crate::v4::metadata;
-use crate::v4::reader::{BufReadSeek, SquashFsReader, SquashfsReaderWithOffset};
-use crate::v4::unix_string::OsStringExt;
-use crate::{
-    Export, FilesystemReader, Id, Node, NodeHeader, SquashfsBlockDevice, SquashfsCharacterDevice,
-    SquashfsDir, SquashfsFileReader, SquashfsSymlink,
-};
+use crate::v4::reader::{BufReadSeek, SquashFsReader};
 
 /// 128KiB
 pub const DEFAULT_BLOCK_SIZE: u32 = 0x20000;
@@ -91,6 +86,43 @@ pub struct SuperBlock {
 pub const NOT_SET: u64 = 0xffff_ffff_ffff_ffff;
 
 impl SuperBlock {
+    /// Return an error if the image or one of its tables is after `total_length`
+    pub(crate) fn check_positions(&self, total_length: u64) -> Result<(), BackhandError> {
+        if self.bytes_used > total_length {
+            error!("corrupted or invalid bytes_used");
+            return Err(BackhandError::CorruptedOrInvalidSquashfs);
+        }
+
+        // check required fields
+        if self.id_table > total_length {
+            error!("corrupted or invalid id_table");
+            return Err(BackhandError::CorruptedOrInvalidSquashfs);
+        }
+        if self.inode_table > total_length {
+            error!("corrupted or invalid inode_table");
+            return Err(BackhandError::CorruptedOrInvalidSquashfs);
+        }
+        if self.dir_table > total_length {
+            error!("corrupted or invalid dir_table");
+            return Err(BackhandError::CorruptedOrInvalidSquashfs);
+        }
+
+        // check optional fields
+        if self.xattr_table != NOT_SET && self.xattr_table > total_length {
+            error!("corrupted or invalid xattr_table");
+            return Err(BackhandError::CorruptedOrInvalidSquashfs);
+        }
+        if self.frag_table != NOT_SET && self.frag_table > total_length {
+            error!("corrupted or invalid frag_table");
+            return Err(BackhandError::CorruptedOrInvalidSquashfs);
+        }
+        if self.export_table != NOT_SET && self.export_table > total_length {
+            error!("corrupted or invalid export_table");
+            return Err(BackhandError::CorruptedOrInvalidSquashfs);
+        }
+        Ok(())
+    }
+
     /// flag value
     pub fn inodes_uncompressed(&self) -> bool {
         self.flags & Flags::InodesStoredUncompressed as u16 != 0
@@ -189,39 +221,31 @@ pub enum Flags {
 
 pub use crate::traits::block_reader::Cache;
 
-/// Squashfs Image initial read information
-///
-/// See [`FilesystemReader`] for a representation with the data extracted and uncompressed.
-pub struct Squashfs<'b> {
-    pub kind: Kind,
-    pub superblock: SuperBlock,
-    /// Compression options that are used for the Compressor located after the Superblock
-    pub compression_options: Option<CompressionOptions>,
-    // Inode Cache `<InodeNumber, Inode>`
-    pub inodes: IntMap<u32, Inode>,
-    /// Root Inode
-    pub root_inode: Inode,
-    /// Bytes containing Directory Table `(<OffsetFromImage, OffsetInData>, Data)`
-    pub dir_blocks: (IntMap<u64, u64>, Vec<u8>),
-    /// Fragments Lookup Table Cache
-    pub fragments: Option<Vec<Fragment>>,
-    /// Export Lookup Table Cache
-    pub export: Option<Vec<Export>>,
-    /// Id Lookup Table Cache
-    pub id: Vec<Id>,
-    //file reader
-    pub file: Box<dyn BufReadSeek + 'b>,
-}
+/// SquashFS v4 image. See [`GenericSquashfs`].
+pub type Squashfs<'b> = GenericSquashfs<'b, V4>;
 
-impl<'b> Squashfs<'b> {
-    /// Read Superblock and Compression Options at current `reader` offset without parsing inodes
-    /// and dirs
-    ///
-    /// Used for unsquashfs (extraction and --stat)
-    pub fn superblock_and_compression_options<R: BufReadSeek + 'b>(
+/// Decodes the SquashFS v4 format for [`GenericSquashfs`]
+pub struct V4;
+
+impl<'b> SquashfsVersion<'b> for V4 {
+    type SuperBlock = SuperBlock;
+    type CompressionOptions = CompressionOptions;
+    type Inode = Inode;
+    type Dir = Dir;
+    type Node = Node<FileInode>;
+    type Blocks = V4Blocks;
+    type FilesystemReader = FilesystemReader<'b>;
+
+    const DEFAULT_KIND: InnerKind = LE_V4_0;
+    const REPEATED_DIR: RepeatedDir = RepeatedDir::Error;
+
+    fn superblock_and_compression_options<R>(
         reader: &mut R,
         kind: &Kind,
-    ) -> Result<(SuperBlock, Option<CompressionOptions>), BackhandError> {
+    ) -> Result<(SuperBlock, Option<CompressionOptions>), BackhandError>
+    where
+        R: BufReadSeek,
+    {
         // Parse SuperBlock
         let mut container = Reader::new(&mut *reader);
         let superblock = SuperBlock::from_reader_with_ctx(
@@ -280,402 +304,124 @@ impl<'b> Squashfs<'b> {
         Ok((superblock, compression_options))
     }
 
-    /// Create `Squashfs` from `Read`er, with the resulting squashfs having read all fields needed
-    /// to regenerate the original squashfs and interact with the fs in memory without needing to
-    /// read again from `Read`er. `reader` needs to start with the beginning of the Image.
-    pub fn from_reader(reader: impl BufReadSeek + 'b) -> Result<Self, BackhandError> {
-        Self::from_reader_with_offset(reader, 0)
+    fn check_positions(superblock: &SuperBlock, total_length: u64) -> Result<(), BackhandError> {
+        superblock.check_positions(total_length)
     }
 
-    /// Same as [`Self::from_reader`], but seek'ing to `offset` in `reader` before Reading
-    ///
-    /// Uses default [`Kind`]: [`LE_V4_0`]
-    pub fn from_reader_with_offset(
-        reader: impl BufReadSeek + 'b,
-        offset: u64,
-    ) -> Result<Self, BackhandError> {
-        Self::from_reader_with_offset_and_kind(reader, offset, Kind::from_inner(LE_V4_0))
+    fn tables(superblock: &SuperBlock) -> Tables {
+        Tables {
+            inode_count: superblock.inode_count,
+            root_inode: InodeRef::from_raw(superblock.root_inode),
+            inode_table: superblock.inode_table,
+            dir_table: superblock.dir_table,
+        }
     }
 
-    /// Same as [`Self::from_reader_with_offset`], but including custom `kind`
-    pub fn from_reader_with_offset_and_kind(
-        reader: impl BufReadSeek + 'b,
-        offset: u64,
-        kind: Kind,
-    ) -> Result<Self, BackhandError> {
-        let reader: Box<dyn BufReadSeek + 'b> = if offset == 0 {
-            Box::new(reader)
-        } else {
-            let reader = SquashfsReaderWithOffset::new(reader, offset)?;
-            Box::new(reader)
-        };
-        Self::inner_from_reader_with_offset_and_kind(reader, kind)
+    fn read_metadata_block<R>(
+        reader: &mut R,
+        superblock: &SuperBlock,
+        kind: &Kind,
+    ) -> Result<Vec<u8>, BackhandError>
+    where
+        R: BufReadSeek,
+    {
+        metadata::read_block(reader, superblock, kind)
     }
 
-    fn inner_from_reader_with_offset_and_kind(
+    fn read_inode(bytes: &[u8], superblock: &SuperBlock, kind: &Kind) -> Result<Inode, DekuError> {
+        Inode::from_reader_with_ctx(
+            &mut Reader::new(&mut Cursor::new(bytes)),
+            (
+                superblock.bytes_used,
+                superblock.block_size,
+                superblock.block_log,
+                kind.inner.type_endian,
+            ),
+        )
+    }
+
+    fn inode_number(inode: &Inode) -> u32 {
+        inode.header.inode_number
+    }
+
+    fn dir_location(inode: &Inode) -> Option<DirLocation> {
+        match &inode.inner {
+            InodeInner::BasicDirectory(dir) => {
+                Some(DirLocation::new(dir.block_index, dir.block_offset, dir.file_size.into()))
+            }
+            InodeInner::ExtendedDirectory(dir) => {
+                Some(DirLocation::new(dir.block_index, dir.block_offset, dir.file_size))
+            }
+            InodeInner::BasicFile(_)
+            | InodeInner::BasicSymlink(_)
+            | InodeInner::BasicBlockDevice(_)
+            | InodeInner::BasicCharacterDevice(_)
+            | InodeInner::BasicNamedPipe(_)
+            | InodeInner::BasicSocket(_)
+            | InodeInner::ExtendedFile(_)
+            | InodeInner::ExtendedSymlink(_)
+            | InodeInner::ExtendedBlockDevice(_)
+            | InodeInner::ExtendedCharacterDevice(_)
+            | InodeInner::ExtendedNamedPipe(_)
+            | InodeInner::ExtendedSocket(_) => None,
+        }
+    }
+
+    fn read_listing(bytes: &[u8], kind: &Kind) -> Vec<Dir> {
+        Dir::read_listing(bytes, kind.inner.type_endian)
+    }
+
+    fn entries(dir: &Dir) -> impl Iterator<Item = ListingEntry<'_>> {
+        dir.dir_entries.iter().map(|entry| ListingEntry {
+            name: &entry.name,
+            inode: InodeRef { block: dir.start.into(), offset: entry.offset },
+        })
+    }
+
+    fn filesystem_reader(
         mut reader: Box<dyn BufReadSeek + 'b>,
         kind: Kind,
-    ) -> Result<Self, BackhandError> {
-        let (superblock, compression_options) =
-            Self::superblock_and_compression_options(&mut reader, &kind)?;
-
-        // Check if legal image
-        let total_length = reader.seek(SeekFrom::End(0))?;
-        reader.rewind()?;
-        if superblock.bytes_used > total_length {
-            error!("corrupted or invalid bytes_used");
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
-
-        // check required fields
-        if superblock.id_table > total_length {
-            error!("corrupted or invalid xattr_table");
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
-        if superblock.inode_table > total_length {
-            error!("corrupted or invalid inode_table");
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
-        if superblock.dir_table > total_length {
-            error!("corrupted or invalid dir_table");
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
-
-        // check optional fields
-        if superblock.xattr_table != NOT_SET && superblock.xattr_table > total_length {
-            error!("corrupted or invalid frag_table");
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
-        if superblock.frag_table != NOT_SET && superblock.frag_table > total_length {
-            error!("corrupted or invalid frag_table");
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
-        if superblock.export_table != NOT_SET && superblock.export_table > total_length {
-            error!("corrupted or invalid export_table");
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
-
-        // Read all fields from filesystem to make a Squashfs
-        info!("Reading Inodes");
-        let (root_inode, inodes) = reader.inodes(&superblock, &kind)?;
-
-        info!("Reading Fragments");
-        let fragments = reader.fragments(&superblock, &kind)?;
-        let fragment_ptr = fragments.as_ref().map(|frag| frag.0);
-        let fragment_table = fragments.map(|a| a.1);
-
-        info!("Reading Exports");
-        let export = reader.export(&superblock, &kind)?;
-        let export_ptr = export.as_ref().map(|export| export.0);
-        let export_table = export.map(|a| a.1);
-
-        info!("Reading Ids");
-        let id = reader.id(&superblock, &kind)?;
-        let id_ptr = id.0;
-        let id_table = id.1;
-
-        let last_dir_position = if let Some(fragment_ptr) = fragment_ptr {
-            trace!("using fragment for end of dir");
-            fragment_ptr
-        } else if let Some(export_ptr) = export_ptr {
-            trace!("using export for end of dir");
-            export_ptr
-        } else {
-            trace!("using id for end of dir");
-            id_ptr
-        };
-
-        info!("Reading Dirs");
-        let dir_blocks = reader.uncompress_metadatas(
-            superblock.dir_table,
-            &superblock,
-            last_dir_position,
-            &kind,
-        )?;
-
-        let squashfs = Squashfs {
+        superblock: &SuperBlock,
+        compression_options: Option<CompressionOptions>,
+    ) -> Result<FilesystemReader<'b>, BackhandError> {
+        let fragments = reader.fragments(superblock, &kind)?;
+        let id_table = reader.id(superblock, &kind)?;
+        Ok(FilesystemReader {
             kind,
-            superblock,
+            block_size: superblock.block_size,
+            block_log: superblock.block_log,
+            compressor: Some(superblock.compressor.into()),
             compression_options,
-            inodes,
-            root_inode,
-            dir_blocks,
-            fragments: fragment_table,
-            export: export_table,
-            id: id_table,
-            file: reader,
-        };
-
-        // show info about flags
-        if superblock.inodes_uncompressed() {
-            info!("flag: inodes uncompressed");
-        }
-
-        if superblock.data_block_stored_uncompressed() {
-            info!("flag: data blocks stored uncompressed");
-        }
-
-        if superblock.fragments_stored_uncompressed() {
-            info!("flag: fragments stored uncompressed");
-        }
-
-        if superblock.fragments_are_not_used() {
-            info!("flag: fragments are not used");
-        }
-
-        if superblock.fragments_are_always_generated() {
-            info!("flag: fragments are always generated");
-        }
-
-        if superblock.data_has_been_deduplicated() {
-            info!("flag: data has been duplicated");
-        }
-
-        if superblock.nfs_export_table_exists() {
-            info!("flag: nfs export table exists");
-        }
-
-        if superblock.xattrs_are_stored_uncompressed() {
-            info!("flag: xattrs are stored uncompressed");
-        }
-
-        if superblock.compressor_options_are_present() {
-            info!("flag: compressor options are present");
-        }
-
-        info!("Successful Read");
-        Ok(squashfs)
+            mod_time: superblock.mod_time,
+            id_table,
+            fragments,
+            root: Nodes { nodes: vec![] },
+            reader: Mutex::new(reader),
+            cache: RwLock::default(),
+            no_duplicate_files: superblock.data_has_been_deduplicated(),
+        })
     }
 
-    /// # Returns
-    /// - `Ok(Some(Vec<Dir>))` when found dir
-    /// - `Ok(None)`           when empty dir
-    pub(crate) fn dir_from_index(
-        &self,
-        block_index: u64,
-        file_size: u32,
-        block_offset: usize,
-    ) -> Result<Option<Vec<Dir>>, BackhandError> {
-        trace!("- block index : {:02x?}", block_index);
-        trace!("- file_size   : {:02x?}", file_size);
-        trace!("- block offset: {:02x?}", block_offset);
-        if file_size < 4 {
-            return Ok(None);
-        }
-
-        let Some(offset) = self.dir_blocks.0.get(&block_index) else {
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        };
-        let Some(block) = &self.dir_blocks.1.get(*offset as usize..) else {
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        };
-
-        if (block.len() as u32) < (block_offset as u32 + file_size - 3) {
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
-
-        let bytes = &block[block_offset..][..file_size as usize - 3];
-        let mut dirs = vec![];
-        // Read until we fail to turn bytes into `T`
-        let mut cursor = Cursor::new(bytes);
-        let mut container = Reader::new(&mut cursor);
-        while let Ok(t) = Dir::from_reader_with_ctx(&mut container, self.kind.inner.type_endian) {
-            dirs.push(t);
-        }
-
-        trace!("finish");
-        Ok(Some(dirs))
+    fn node(
+        filesystem: &FilesystemReader<'b>,
+        path: PathBuf,
+        inode: Inode,
+    ) -> Result<Self::Node, BackhandError> {
+        let header = NodeHeader::from_inode(inode.header, &filesystem.id_table)?;
+        let mut node = Node::new(path, header, inode.inner.into());
+        node.inode_number = Some(inode.header.inode_number);
+        Ok(node)
     }
 
-    fn extract_dir(
-        &self,
-        fullpath: &mut PathBuf,
-        root: &mut Nodes<SquashfsFileReader>,
-        dir_inode: &Inode,
-        id_table: &[Id],
-        visited_inodes: &mut IntSet<u32>,
-    ) -> Result<(), BackhandError> {
-        // A corrupted image can point a dir entry back at a dir that is already being read,
-        // and following that would recurse until the stack is gone
-        if !visited_inodes.insert(dir_inode.header.inode_number) {
-            error!("self referential dir to already read inode");
-            return Err(BackhandError::UnexpectedInode);
-        }
-
-        let dirs = match &dir_inode.inner {
-            InodeInner::BasicDirectory(basic_dir) => {
-                trace!("BASIC_DIR inodes: {:02x?}", basic_dir);
-                self.dir_from_index(
-                    u64::from(basic_dir.block_index),
-                    u32::from(basic_dir.file_size),
-                    basic_dir.block_offset as usize,
-                )?
-            }
-            InodeInner::ExtendedDirectory(ext_dir) => {
-                trace!("EXT_DIR: {:#02x?}", ext_dir);
-                self.dir_from_index(
-                    u64::from(ext_dir.block_index),
-                    ext_dir.file_size,
-                    ext_dir.block_offset as usize,
-                )?
-            }
-            _ => return Err(BackhandError::UnexpectedInode),
-        };
-        if let Some(dirs) = dirs {
-            for d in &dirs {
-                trace!("extracting entry: {:#?}", d.dir_entries);
-                for entry in &d.dir_entries {
-                    let Ok(inode_key) = (d.inode_num as i32 + entry.inode_offset as i32).try_into()
-                    else {
-                        return Err(BackhandError::CorruptedOrInvalidSquashfs);
-                    };
-                    let Some(found_inode) = &self.inodes.get(&inode_key) else {
-                        return Err(BackhandError::CorruptedOrInvalidSquashfs);
-                    };
-                    let header = found_inode.header;
-                    fullpath.push(entry.name()?);
-
-                    let inner: InnerNode<SquashfsFileReader> = match entry.t {
-                        // BasicDirectory, ExtendedDirectory
-                        InodeId::BasicDirectory | InodeId::ExtendedDirectory => {
-                            // its a dir, extract all children inodes
-                            self.extract_dir(
-                                fullpath,
-                                root,
-                                found_inode,
-                                &self.id,
-                                visited_inodes,
-                            )?;
-                            InnerNode::Dir(SquashfsDir::default())
-                        }
-                        // Basic or Extended File
-                        InodeId::BasicFile | InodeId::ExtendedFile => {
-                            let inner = match &found_inode.inner {
-                                InodeInner::BasicFile(file) => {
-                                    SquashfsFileReader::Basic(file.clone())
-                                }
-                                InodeInner::ExtendedFile(file) => {
-                                    SquashfsFileReader::Extended(file.clone())
-                                }
-                                _ => return Err(BackhandError::UnexpectedInode),
-                            };
-                            InnerNode::File(inner)
-                        }
-                        // Basic or Extended Symlink
-                        InodeId::BasicSymlink | InodeId::ExtendedSymlink => {
-                            let link = self.symlink_target_path(found_inode)?;
-                            InnerNode::Symlink(SquashfsSymlink { link })
-                        }
-                        // Basic or Extended CharacterDevice
-                        InodeId::BasicCharacterDevice | InodeId::ExtendedCharacterDevice => {
-                            let device_number = Self::char_device_number(found_inode)?;
-                            InnerNode::CharacterDevice(SquashfsCharacterDevice { device_number })
-                        }
-                        // Basic or Extended BlockDevice
-                        InodeId::BasicBlockDevice | InodeId::ExtendedBlockDevice => {
-                            let device_number = Self::block_device_number(found_inode)?;
-                            InnerNode::BlockDevice(SquashfsBlockDevice { device_number })
-                        }
-                        InodeId::BasicNamedPipe | InodeId::ExtendedNamedPipe => {
-                            InnerNode::NamedPipe
-                        }
-                        InodeId::BasicSocket | InodeId::ExtendedSocket => InnerNode::Socket,
-                    };
-                    let mut node = Node::new(
-                        fullpath.clone(),
-                        NodeHeader::from_inode(header, id_table)?,
-                        inner,
-                    );
-                    node.inode_number = Some(header.inode_number);
-                    root.nodes.push(node);
-                    fullpath.pop();
-                }
-            }
-        }
-        //TODO: todo!("verify all the paths are valid");
-        Ok(())
+    fn set_nodes(filesystem: &mut FilesystemReader<'b>, nodes: Vec<Self::Node>) {
+        filesystem.root = Nodes { nodes };
     }
 
-    /// Symlink target path
-    ///
-    /// # Returns
-    /// `Ok(target_path)`
-    fn symlink_target_path(&self, inode: &Inode) -> Result<PathBuf, BackhandError> {
-        let target_path = match &inode.inner {
-            InodeInner::BasicSymlink(basic_sym) => Some(&basic_sym.target_path),
-            InodeInner::ExtendedSymlink(ext_sym) => Some(&ext_sym.target_path),
-            _ => None,
-        };
-        if let Some(target_path) = target_path {
-            let path = OsString::from_vec(target_path.to_vec());
-            return Ok(PathBuf::from(path));
-        }
-
-        error!("symlink not found");
-        Err(BackhandError::FileNotFound)
+    fn get_compressor(superblock: &SuperBlock) -> types::Compressor {
+        superblock.compressor.into()
     }
 
-    /// Char Device Number
-    ///
-    /// # Returns
-    /// `Ok(dev_num)`
-    fn char_device_number(inode: &Inode) -> Result<u32, BackhandError> {
-        match &inode.inner {
-            InodeInner::BasicCharacterDevice(spc_file) => return Ok(spc_file.device_number),
-            InodeInner::ExtendedCharacterDevice(spc_file) => return Ok(spc_file.device_number),
-            _ => {}
-        }
-
-        error!("char dev not found");
-        Err(BackhandError::FileNotFound)
-    }
-
-    /// Block Device Number
-    ///
-    /// # Returns
-    /// `Ok(dev_num)`
-    fn block_device_number(inode: &Inode) -> Result<u32, BackhandError> {
-        match &inode.inner {
-            InodeInner::BasicBlockDevice(spc_file) => return Ok(spc_file.device_number),
-            InodeInner::ExtendedBlockDevice(spc_file) => return Ok(spc_file.device_number),
-            _ => {}
-        }
-
-        error!("block dev not found");
-        Err(BackhandError::FileNotFound)
-    }
-
-    /// Convert into [`FilesystemReader`] by extracting all file bytes and converting into a filesystem
-    /// like structure in-memory
-    pub fn into_filesystem_reader(self) -> Result<FilesystemReader<'b>, BackhandError> {
-        info!("creating fs tree");
-        let mut root = Nodes::new_root(NodeHeader::from_inode(self.root_inode.header, &self.id)?);
-        root.nodes[0].inode_number = Some(self.root_inode.header.inode_number);
-        let mut visited_inodes = IntSet::default();
-        self.extract_dir(
-            &mut PathBuf::from("/"),
-            &mut root,
-            &self.root_inode,
-            &self.id,
-            &mut visited_inodes,
-        )?;
-        root.nodes.sort();
-
-        info!("created fs tree");
-        let filesystem = FilesystemReader {
-            kind: self.kind,
-            block_size: self.superblock.block_size,
-            block_log: self.superblock.block_log,
-            compressor: Some(self.superblock.compressor.into()),
-            compression_options: self.compression_options,
-            mod_time: self.superblock.mod_time,
-            id_table: self.id,
-            fragments: self.fragments,
-            root,
-            reader: Mutex::new(Box::new(self.file)),
-            cache: RwLock::new(Cache::default()),
-            no_duplicate_files: self.superblock.data_has_been_deduplicated(),
-        };
-        Ok(filesystem)
+    fn get_block_size(superblock: &SuperBlock) -> u32 {
+        superblock.block_size
     }
 }

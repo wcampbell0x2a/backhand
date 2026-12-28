@@ -9,8 +9,7 @@ use std::io::{Cursor, Read};
 use std::process::Command;
 
 use backhand::{
-    DEFAULT_BLOCK_SIZE, FilesystemReader, FilesystemWriter, InnerNode, NodeHeader,
-    SquashfsFileReader,
+    DEFAULT_BLOCK_SIZE, FileInode, FilesystemReader, FilesystemWriter, InnerNode, NodeHeader,
 };
 
 const BLOCK: usize = DEFAULT_BLOCK_SIZE as usize;
@@ -39,7 +38,7 @@ fn write_image(files: &[(&str, &[u8])], duplicate_check: bool) -> Vec<u8> {
 }
 
 /// Return the inode and the content of each file, in the order of `names`
-fn read_files(image: &[u8], names: &[&str]) -> Vec<(SquashfsFileReader, Vec<u8>)> {
+fn read_files(image: &[u8], names: &[&str]) -> Vec<(FileInode, Vec<u8>)> {
     let reader = FilesystemReader::from_reader(Cursor::new(image)).unwrap();
     names
         .iter()
@@ -57,7 +56,7 @@ fn read_files(image: &[u8], names: &[&str]) -> Vec<(SquashfsFileReader, Vec<u8>)
 }
 
 /// Check that each file reads back with its own content, and return the inodes
-fn assert_contents(image: &[u8], files: &[(&str, &[u8])]) -> Vec<SquashfsFileReader> {
+fn assert_contents(image: &[u8], files: &[(&str, &[u8])]) -> Vec<FileInode> {
     let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
     read_files(image, &names)
         .into_iter()

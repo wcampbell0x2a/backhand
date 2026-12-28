@@ -1,7 +1,7 @@
 use std::sync::{Mutex, RwLock};
 
 use crate::error::BackhandError;
-use crate::kinds::Kind;
+use crate::kinds::{Kind, LE_V4_0};
 use crate::traits::block_reader::{self, BlockReaderVersion, Cache};
 use crate::v4::compressor::CompressionOptions;
 use crate::v4::data::DataSize;
@@ -9,7 +9,7 @@ use crate::v4::filesystem::node::Nodes;
 use crate::v4::fragment::Fragment;
 use crate::v4::id::Id;
 use crate::v4::reader::BufReadSeek;
-use crate::{Node, Squashfs, SquashfsFileReader};
+use crate::{FileInode, Node, Squashfs};
 
 /// A file's `frag_index` when it has no tail stored in a fragment block
 const NO_FRAGMENT: usize = 0xffffffff;
@@ -23,7 +23,7 @@ use crate::traits::block_reader_parallel as block_reader_impl;
 pub type SquashfsRawData<'a, 'b> = block_reader_impl::SquashfsRawData<'a, 'b, V4Blocks>;
 
 /// A [`std::io::Read`] + [`std::io::Seek`] handle over one v4 file's decompressed contents
-pub type SquashfsReadFile<'a, 'b> = block_reader_impl::SquashfsReadFile<'a, 'b, V4Blocks>;
+pub type FileReader<'a, 'b> = block_reader_impl::FileReader<'a, 'b, V4Blocks>;
 
 /// Representation of SquashFS filesystem after read from image
 /// - Use [`Self::from_reader`] to read into `Self` from a `reader`
@@ -101,7 +101,7 @@ pub struct FilesystemReader<'b> {
     /// Fragments Lookup Table
     pub fragments: Option<Vec<Fragment>>,
     /// All files and directories in filesystem
-    pub root: Nodes<SquashfsFileReader>,
+    pub root: Nodes<FileInode>,
     /// File reader
     pub(crate) reader: Mutex<Box<dyn BufReadSeek + 'b>>,
     /// Cache used in the decompression
@@ -111,15 +111,14 @@ pub struct FilesystemReader<'b> {
 }
 
 impl<'b> FilesystemReader<'b> {
-    /// Call [`Squashfs::from_reader`], then [`Squashfs::into_filesystem_reader`]
+    /// Read all inodes and directories of the image, but not the data of files
     ///
     /// With default kind: [`crate::kind::LE_V4_0`] and offset `0`.
     pub fn from_reader<R>(reader: R) -> Result<Self, BackhandError>
     where
         R: BufReadSeek + 'b,
     {
-        let squashfs = Squashfs::from_reader_with_offset(reader, 0)?;
-        squashfs.into_filesystem_reader()
+        Self::from_reader_with_offset(reader, 0)
     }
 
     /// Same as [`Self::from_reader`], but seek'ing to `offset` in `reader` before reading
@@ -127,8 +126,7 @@ impl<'b> FilesystemReader<'b> {
     where
         R: BufReadSeek + 'b,
     {
-        let squashfs = Squashfs::from_reader_with_offset(reader, offset)?;
-        squashfs.into_filesystem_reader()
+        Self::from_reader_with_offset_and_kind(reader, offset, Kind::from_inner(LE_V4_0))
     }
 
     /// Same as [`Self::from_reader_with_offset`], but setting custom `kind`
@@ -140,19 +138,18 @@ impl<'b> FilesystemReader<'b> {
     where
         R: BufReadSeek + 'b,
     {
-        let squashfs = Squashfs::from_reader_with_offset_and_kind(reader, offset, kind)?;
-        squashfs.into_filesystem_reader()
+        Squashfs::from_reader_with_offset_and_kind(reader, offset, kind)?.into_filesystem_reader()
     }
 
     /// Return a file handler for this file
-    pub fn file<'a>(&'a self, file: &'a SquashfsFileReader) -> FilesystemReaderFile<'a, 'b> {
-        FilesystemReaderFile::new(self, file)
+    pub fn file<'a>(&'a self, file: &'a FileInode) -> FileHandle<'a, 'b> {
+        FileHandle::new(self, file)
     }
 
     /// Iterator of all files, including the root
     ///
     /// # Example
-    /// Used when extracting a file from the image, for example using [`FilesystemReaderFile`]:
+    /// Used when extracting a file from the image, for example using [`FileHandle`]:
     /// ```rust,no_run
     /// # use std::fs::File;
     /// # use std::io::BufReader;
@@ -177,7 +174,7 @@ impl<'b> FilesystemReader<'b> {
     ///     }
     /// }
     /// ```
-    pub fn files(&self) -> impl Iterator<Item = &Node<SquashfsFileReader>> {
+    pub fn files(&self) -> impl Iterator<Item = &Node<FileInode>> {
         self.root.nodes.iter()
     }
 }
@@ -190,7 +187,7 @@ pub struct V4Blocks;
 impl<'b> BlockReaderVersion<'b> for V4Blocks {
     type DataSize = DataSize;
     type Fragment = Fragment;
-    type File = SquashfsFileReader;
+    type File = FileInode;
     type System = FilesystemReader<'b>;
 
     fn data_size(data_size: &Self::DataSize) -> u32 {
@@ -262,23 +259,23 @@ impl<'b> BlockReaderVersion<'b> for V4Blocks {
     }
 }
 
-/// Filesystem handle for a v4 file
-pub type FilesystemReaderFile<'a, 'b> = block_reader::FilesystemReaderFile<'a, 'b, V4Blocks>;
+/// A v4 file and the filesystem that it is in
+pub type FileHandle<'a, 'b> = block_reader::FileHandle<'a, 'b, V4Blocks>;
 
-impl<'a, 'b> FilesystemReaderFile<'a, 'b> {
-    /// Create [`SquashfsReadFile`] that impls [`std::io::Read`] from [`FilesystemReaderFile`].
+impl<'a, 'b> FileHandle<'a, 'b> {
+    /// Create [`FileReader`] that impls [`std::io::Read`] from [`FileHandle`].
     /// This can be used to then call functions from [`std::io::Read`]
     /// to de-compress and read the data from this file.
     ///
     /// [Read::read]: std::io::Read::read
     /// [Vec::clear]: Vec::clear
-    pub fn reader(&self) -> SquashfsReadFile<'a, 'b> {
+    pub fn reader(&self) -> FileReader<'a, 'b> {
         self.raw_data_reader().into_reader()
     }
 
     /// Same as [`Self::reader`], but reporting a file whose fragment index is not in the fragment
     /// table instead of silently treating it as having no fragment.
-    pub fn reader_checked(&self) -> Result<SquashfsReadFile<'a, 'b>, BackhandError> {
+    pub fn reader_checked(&self) -> Result<FileReader<'a, 'b>, BackhandError> {
         Ok(self.raw_data_reader_checked()?.into_reader())
     }
 

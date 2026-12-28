@@ -3,16 +3,15 @@
 //! For each directory inode, the directory table stores a linear list of all entries,
 //! with references back to the inodes that describe those entries.
 
-use std::ffi::OsStr;
 use std::io::Cursor;
-use std::path::{Component, Path};
+use std::path::Path;
 
 use deku::ctx::Endian;
 use deku::prelude::*;
 
 use crate::error::BackhandError;
+use crate::traits::squashfs::dir_entry_name;
 use crate::v4::inode::InodeId;
-use crate::v4::unix_string::OsStrExt;
 
 #[derive(Debug, DekuRead, DekuWrite, Clone, PartialEq, Eq)]
 #[deku(ctx = "type_endian: deku::ctx::Endian")]
@@ -80,17 +79,7 @@ pub struct DirEntry {
 
 impl DirEntry {
     pub fn name(&self) -> Result<&Path, BackhandError> {
-        // allow root and nothing else
-        if self.name == Component::RootDir.as_os_str().as_bytes() {
-            return Ok(Path::new(Component::RootDir.as_os_str()));
-        }
-        let path = Path::new(OsStr::from_bytes(&self.name));
-        // if not a simple filename, return an error
-        let filename = path.file_name().map(OsStrExt::as_bytes);
-        if filename != Some(&self.name) {
-            return Err(BackhandError::InvalidFilePath);
-        }
-        Ok(path)
+        dir_entry_name(&self.name)
     }
 }
 

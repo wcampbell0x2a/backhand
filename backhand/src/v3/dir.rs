@@ -4,13 +4,14 @@
 //! with references back to the inodes that describe those entries.
 
 use core::fmt;
-use std::ffi::OsStr;
-use std::path::{Component, Path};
+use std::io::Cursor;
+use std::path::Path;
 
+use deku::ctx::{Endian, Order};
 use deku::prelude::*;
 
 use crate::BackhandError;
-use crate::v3::unix_string::OsStrExt;
+use crate::traits::squashfs::dir_entry_name;
 
 /// `squashfs_dir_header`
 #[derive(Debug, DekuRead, Clone, PartialEq, Eq)]
@@ -42,6 +43,18 @@ impl Dir {
             inode_num: lowest_inode as i32,
             dir_entries: vec![],
         }
+    }
+
+    /// Parse all headers, with their entries, from the listing of one directory
+    pub(crate) fn read_listing(bytes: &[u8], type_endian: Endian, bit_order: Order) -> Vec<Self> {
+        let mut dirs = vec![];
+        // Read until we fail to turn bytes into `Dir`
+        let mut cursor = Cursor::new(bytes);
+        let mut container = Reader::new(&mut cursor);
+        while let Ok(dir) = Self::from_reader_with_ctx(&mut container, (type_endian, bit_order)) {
+            dirs.push(dir);
+        }
+        dirs
     }
 
     pub fn push(&mut self, entry: DirEntry) {
@@ -110,17 +123,7 @@ impl fmt::Debug for DirEntry {
 
 impl DirEntry {
     pub fn name(&self) -> Result<&Path, BackhandError> {
-        // allow root and nothing else
-        if self.name == Component::RootDir.as_os_str().as_bytes() {
-            return Ok(Path::new(Component::RootDir.as_os_str()));
-        }
-        let path = Path::new(OsStr::from_bytes(&self.name));
-        // if not a simple filename, return an error
-        let filename = path.file_name().map(OsStrExt::as_bytes);
-        if filename != Some(&self.name) {
-            return Err(BackhandError::InvalidFilePath);
-        }
-        Ok(path)
+        dir_entry_name(&self.name)
     }
 }
 

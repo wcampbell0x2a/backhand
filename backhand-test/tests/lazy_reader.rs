@@ -1,4 +1,4 @@
-//! `LazyFilesystemReader` must give the same nodes and data as `FilesystemReader`
+//! Lookups in `Squashfs` must give the same nodes and data as `FilesystemReader`
 
 mod common;
 
@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use backhand::kind::{self, Kind};
 use backhand::{
-    BackhandError, BufReadSeek, FilesystemReader, FilesystemWriter, InnerNode,
-    LazyFilesystemReader, Node, NodeHeader, Squashfs, SquashfsBlockDevice, SquashfsCharacterDevice,
-    SquashfsDir, SquashfsFileReader, SquashfsSymlink,
+    BackhandError, BufReadSeek, FilesystemReader, FilesystemWriter, InnerNode, Node, NodeHeader,
+    Squashfs, SquashfsBlockDevice, SquashfsCharacterDevice, SquashfsDir, SquashfsFileReader,
+    SquashfsSymlink,
 };
 
 /// Open each path of an image with both readers, and compare the results
@@ -24,8 +24,7 @@ where
 {
     let full =
         FilesystemReader::from_reader_with_offset_and_kind(open_image(), offset, kind()).unwrap();
-    let lazy = LazyFilesystemReader::from_reader_with_offset_and_kind(open_image(), offset, kind())
-        .unwrap();
+    let lazy = Squashfs::from_reader_with_offset_and_kind(open_image(), offset, kind()).unwrap();
 
     for expected in full.files() {
         let path = &expected.fullpath;
@@ -112,7 +111,7 @@ fn test_paths() {
     fs.push_dir("dir", NodeHeader::default()).unwrap();
     fs.push_file(Cursor::new(b"content"), "dir/file", NodeHeader::default()).unwrap();
     fs.push_symlink("dir", "link", NodeHeader::default()).unwrap();
-    let lazy = LazyFilesystemReader::from_reader(Cursor::new(write_image(&mut fs))).unwrap();
+    let lazy = Squashfs::from_reader(Cursor::new(write_image(&mut fs))).unwrap();
 
     for path in ["/dir/file", "dir/file", "./dir/../dir/file"] {
         assert_eq!(lazy.open(path).unwrap().fullpath, Path::new("/dir/file"), "{path}");
@@ -195,7 +194,7 @@ fn test_corrupt_images_do_not_panic() {
             let position = rng.usize(..corrupt.len());
             corrupt[position] = rng.u8(..);
         }
-        let Ok(lazy) = LazyFilesystemReader::from_reader(Cursor::new(corrupt)) else { continue };
+        let Ok(lazy) = Squashfs::from_reader(Cursor::new(corrupt)) else { continue };
         let _ = lazy.open("dir/file");
         let _ = lazy.open("link");
         let _ = lazy.read_dir("/");
@@ -257,7 +256,7 @@ fn test_open_reads_only_part_of_the_tables() {
     FilesystemReader::from_reader(new_reader()).unwrap();
     let full_count = count.swap(0, Ordering::Relaxed);
 
-    let lazy = LazyFilesystemReader::from_reader(new_reader()).unwrap();
+    let lazy = Squashfs::from_reader(new_reader()).unwrap();
     assert_eq!(lazy.read_dir("dir25").unwrap().len(), 100);
     let lazy_count = count.swap(0, Ordering::Relaxed);
     assert!(lazy_count * 10 < full_count, "lazy: {lazy_count} bytes, full: {full_count} bytes");

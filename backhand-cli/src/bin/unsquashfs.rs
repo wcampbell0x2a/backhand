@@ -12,8 +12,8 @@ use backhand::V3;
 use backhand::kind::Kind;
 use backhand::traits::filesystem::{BackhandInnerNode, BackhandNode, BackhandNodeHeader};
 use backhand::{
-    BackhandError, DEFAULT_BLOCK_SIZE, FilesystemReaderTrait, LazyFilesystemReader,
-    SquashfsVersion, V4, create_squashfs_from_kind,
+    BackhandError, DEFAULT_BLOCK_SIZE, FilesystemReaderTrait, SquashfsVersion, V4,
+    create_subtree_from_kind,
 };
 use backhand_cli::after_help;
 use clap::builder::PossibleValuesParser;
@@ -183,22 +183,6 @@ struct Args {
     quiet: bool,
 }
 
-/// Read the image, but only the part that `path_filter` needs if the image is v4
-///
-/// Return [`BackhandError::FileNotFound`] if a v4 image has no node at `path_filter`.
-fn open_filesystem<'a>(
-    file: &'a mut BufReader<File>,
-    offset: u64,
-    kind: Kind,
-    path_filter: &Path,
-) -> Result<Box<dyn FilesystemReaderTrait + 'a>, BackhandError> {
-    if path_filter == Path::new("/") || kind.version_major() != 4 {
-        return create_squashfs_from_kind(file, offset, kind);
-    }
-    let lazy = LazyFilesystemReader::from_reader_with_offset_and_kind(file, offset, kind)?;
-    Ok(Box::new(lazy.into_subtree(path_filter)?))
-}
-
 fn report_open_error(args: &Args, pb: &ProgressBar, e: BackhandError) {
     match e {
         BackhandError::FileNotFound if args.path_filter != Path::new("/") => {
@@ -224,7 +208,8 @@ fn try_all_kinds(
             file.seek(SeekFrom::Start(0)).map_err(|e| format!("Failed to seek: {}", e))?;
 
             let success = {
-                let result = open_filesystem(file, offset, kind.clone(), path_filter);
+                let result =
+                    create_subtree_from_kind(&mut *file, offset, kind.clone(), path_filter);
                 match result {
                     // The kind is correct if only the path is missing
                     Ok(_) | Err(BackhandError::FileNotFound) => true,
@@ -290,7 +275,7 @@ fn handle_with_kind<'a>(
         }
     }
 
-    match open_filesystem(file, args.offset, kind.clone(), &args.path_filter) {
+    match create_subtree_from_kind(file, args.offset, kind.clone(), &args.path_filter) {
         Ok(filesystem) => Ok((filesystem, kind)),
         Err(e) => {
             report_open_error(args, pb, e);
@@ -326,7 +311,12 @@ fn handle_auto_detect_kind<'a>(
                 pb.println(line);
             }
 
-            match open_filesystem(file, args.offset, detected_kind.clone(), &args.path_filter) {
+            match create_subtree_from_kind(
+                file,
+                args.offset,
+                detected_kind.clone(),
+                &args.path_filter,
+            ) {
                 Ok(filesystem) => Ok((filesystem, detected_kind)),
                 Err(e) => {
                     report_open_error(args, pb, e);

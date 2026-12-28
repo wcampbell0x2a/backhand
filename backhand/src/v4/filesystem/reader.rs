@@ -9,7 +9,7 @@ use crate::v4::filesystem::node::Nodes;
 use crate::v4::fragment::Fragment;
 use crate::v4::id::Id;
 use crate::v4::reader::BufReadSeek;
-use crate::{LazyFilesystemReader, Node, SquashfsFileReader};
+use crate::{Node, Squashfs, SquashfsFileReader};
 
 /// A file's `frag_index` when it has no tail stored in a fragment block
 const NO_FRAGMENT: usize = 0xffffffff;
@@ -138,8 +138,7 @@ impl<'b> FilesystemReader<'b> {
     where
         R: BufReadSeek + 'b,
     {
-        LazyFilesystemReader::from_reader_with_offset_and_kind(reader, offset, kind)?
-            .into_filesystem_reader()
+        Squashfs::from_reader_with_offset_and_kind(reader, offset, kind)?.into_filesystem_reader()
     }
 
     /// Return a file handler for this file

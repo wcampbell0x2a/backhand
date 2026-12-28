@@ -130,6 +130,7 @@ impl<'a> Entry<'a> {
         inode_writer: &mut MetadataWriter,
         file_size: usize,
         added: &Added,
+        link_count: u32,
         superblock: &SuperBlock,
         kind: &Kind,
         id_table: &[Id],
@@ -146,10 +147,10 @@ impl<'a> Entry<'a> {
 
         match added {
             Added::Data { blocks_start, block_sizes, sparse } => {
-                // A basic inode has no `sparse` field, thus a file with holes needs an extended
-                // inode. This is the same as mksquashfs.
-                let basic = match *sparse {
-                    0 => u32::try_from(file_size).ok().zip(u32::try_from(*blocks_start).ok()),
+                // A basic inode has no `sparse` or `link_count` field, thus a file with holes or
+                // hard links needs an extended inode. This is the same as mksquashfs.
+                let basic = match (*sparse, link_count) {
+                    (0, 1) => u32::try_from(file_size).ok().zip(u32::try_from(*blocks_start).ok()),
                     _ => None,
                 };
                 let inode = match basic {
@@ -178,7 +179,7 @@ impl<'a> Entry<'a> {
                                 // least 1 byte, the same as mksquashfs.
                                 sparse: (*sparse).min(file_size.saturating_sub(1)),
                                 block_sizes: block_sizes.to_vec(),
-                                link_count: 1,
+                                link_count,
                                 xattr_index: 0xffffffff, // <- no xattr
                             }),
                         )
@@ -186,6 +187,24 @@ impl<'a> Entry<'a> {
                 };
 
                 Ok(inode.to_bytes(node_path.as_bytes(), inode_writer, superblock, kind))
+            }
+            Added::Fragment { frag_index, block_offset } if link_count > 1 => {
+                let file_inode = Inode::new(
+                    InodeId::ExtendedFile,
+                    header,
+                    InodeInner::ExtendedFile(ExtendedFile {
+                        blocks_start: 0,
+                        frag_index: *frag_index,
+                        block_offset: *block_offset,
+                        file_size: file_size as u64,
+                        sparse: 0,
+                        block_sizes: vec![],
+                        link_count,
+                        xattr_index: 0xffffffff, // <- no xattr
+                    }),
+                );
+
+                Ok(file_inode.to_bytes(node_path.as_bytes(), inode_writer, superblock, kind))
             }
             Added::Fragment { frag_index, block_offset } => {
                 let file_inode = Inode::new(

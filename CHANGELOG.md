@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.6](https://github.com/wcampbell0x2a/backhand/compare/v0.25.5...v0.25.6) - 2026-12-28
+
+### Other
+
+- Support symlink targets of 256 bytes or more
+- Merge pull request #841 from wcampbell0x2a/fix-gzip-window-size
+- Do not write duplicate file data to the image
+- Merge pull request #836 from boRk3D/hardlink-support
+- Run the hard link unit tests only with xz
+- Write hard links
+- Merge pull request #830 from wcampbell0x2a/update-deku-0.21
+- Update deku to 0.21.0
+- Merge pull request #825 from JKathmann/push-sparse-file
+- Find unsquashfs-backhand in parent directories in bench
+- Check xz filter count before the one-call encoder
+- Use one-call liblzma encoder for xz compression
+- Use IntSet for visited inodes in v4 reader
+- Add xz-rust feature to use lzma-rust2 for xz
+- Update Rust crate zstd-safe to v8
+- Update readme
+
 ## [0.25.5](https://github.com/wcampbell0x2a/backhand/compare/v0.25.4...v0.25.5) - 2026-09-26
 
 ### Other

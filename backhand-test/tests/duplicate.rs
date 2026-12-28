@@ -32,8 +32,10 @@ fn write_image(files: &[(&str, &[u8])], duplicate_check: bool) -> Vec<u8> {
         fs.push_file(Cursor::new(content.to_vec()), name, header).unwrap();
     }
     let mut out = Cursor::new(vec![]);
-    fs.write(&mut out).unwrap();
-    out.into_inner()
+    let (_, bytes_written) = fs.write(&mut out).unwrap();
+    let image = out.into_inner();
+    assert_eq!(image.len() as u64, bytes_written, "the output must end where the image ends");
+    image
 }
 
 /// Return the inode and the content of each file, in the order of `names`
@@ -102,7 +104,7 @@ fn test_duplicate_uses_same_data() {
     assert!(with_check.len() < without_check.len());
 }
 
-/// The data after a duplicate goes where the duplicate data was written first
+/// The data after a duplicate comes directly after the data of the original file
 #[test]
 fn test_data_after_duplicate() {
     let content = noise(2 * BLOCK, 5);

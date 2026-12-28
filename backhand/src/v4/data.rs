@@ -1,12 +1,13 @@
 //! File Data
 
-use no_std_io2::io::{Read, Seek, SeekFrom, Write};
+use core::mem;
+
+use no_std_io2::io::{Read, Seek, Write};
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 
 use deku::prelude::*;
 use solana_nohash_hasher::IntMap;
-use xxhash_rust::xxh64::Xxh64;
+use xxhash_rust::xxh64::{Xxh64, xxh64};
 
 use crate::error::BackhandError;
 use crate::v4::filesystem::writer::FilesystemCompressor;
@@ -118,9 +119,9 @@ pub(crate) struct DataWriter<'a> {
         ),
     block_size: u32,
     fs_compressor: FilesystemCompressor,
-    /// If some, cache of HashMap<file_len, HashMap<hash of whole file, (file_len, Added)>>
+    /// If some, cache of HashMap<hash of first block, HashMap<(file_len, hash of whole file), Added>>
     #[allow(clippy::type_complexity)]
-    dup_cache: Option<IntMap<u64, IntMap<u64, (usize, Added)>>>,
+    dup_cache: Option<IntMap<u64, HashMap<(usize, u64), Added>>>,
     /// Un-written fragment_bytes
     pub(crate) fragment_bytes: Vec<u8>,
     pub(crate) fragment_table: Vec<Fragment>,
@@ -280,47 +281,71 @@ impl<'a> DataWriter<'a> {
         let blocks_start = writer.stream_position()?;
         let mut block_sizes = vec![];
 
+        // The writer cannot truncate, so data that is written cannot be removed. Thus, hold the
+        // data in memory while the file can still be a duplicate of one of `candidates`.
+        let first_block_hash = xxh64(chunk, 0);
+        let mut candidates: Vec<&[DataSize]> = self
+            .dup_cache
+            .as_ref()
+            .and_then(|cache| cache.get(&first_block_hash))
+            .into_iter()
+            .flat_map(HashMap::values)
+            .filter_map(|added| match added {
+                Added::Data { block_sizes, .. } => Some(block_sizes.as_slice()),
+                Added::Fragment { .. } => None,
+            })
+            .collect();
+        let mut held_data = vec![];
+
         let mut hasher = Xxh64::new(0);
         let mut sparse = 0;
         while !chunk.is_empty() {
-            if chunk.iter().all(|byte| *byte == 0) {
+            let compressed;
+            let (size, stored): (DataSize, &[u8]) = if chunk.iter().all(|byte| *byte == 0) {
                 // like mksquashfs, store a block of zeros as a hole
-                block_sizes.push(DataSize::hole());
                 sparse += chunk.len() as u64;
+                (DataSize::hole(), &[])
             } else {
-                let cb = self.compressor.compress(chunk, self.fs_compressor, self.block_size)?;
+                compressed =
+                    self.compressor.compress(chunk, self.fs_compressor, self.block_size)?;
 
                 // compression didn't reduce size
-                if cb.len() > chunk.len() {
-                    // store uncompressed
-                    block_sizes.push(DataSize::new_uncompressed(chunk.len() as u32));
-                    writer.write_all(chunk)?;
+                if compressed.len() > chunk.len() {
+                    (DataSize::new_uncompressed(chunk.len() as u32), chunk)
                 } else {
-                    // store compressed
-                    block_sizes.push(DataSize::new_compressed(cb.len() as u32));
-                    writer.write_all(&cb)?;
+                    (DataSize::new_compressed(compressed.len() as u32), &compressed)
                 }
+            };
+
+            candidates.retain(|sizes| sizes.get(block_sizes.len()) == Some(&size));
+            if candidates.is_empty() {
+                writer.write_all(&mem::take(&mut held_data))?;
+                writer.write_all(stored)?;
+            } else {
+                held_data.extend_from_slice(stored);
             }
+            block_sizes.push(size);
+
             hasher.update(chunk);
             chunk = chunk_reader.read_chunk()?;
         }
+        let possible_duplicate = !candidates.is_empty();
 
-        let added = (chunk_reader.file_len, Added::Data { blocks_start, block_sizes, sparse });
+        let file_len = chunk_reader.file_len;
+        let added = Added::Data { blocks_start, block_sizes, sparse };
         let Some(dup_cache) = &mut self.dup_cache else {
-            return Ok(added);
+            return Ok((file_len, added));
         };
 
-        // The hash is known only after the whole file is read. Thus, like mksquashfs, write the
-        // data first, then seek back so that the next data writes over a duplicate.
-        let files_with_len = dup_cache.entry(chunk_reader.file_len as u64).or_default();
-        match files_with_len.entry(hasher.digest()) {
-            Entry::Occupied(original) => {
-                trace!("duplicate file data found");
-                writer.seek(SeekFrom::Start(blocks_start))?;
-                Ok(original.get().clone())
-            }
-            Entry::Vacant(entry) => Ok(entry.insert(added).clone()),
+        let same_first_block = dup_cache.entry(first_block_hash).or_default();
+        let file_key = (file_len, hasher.digest());
+        if let Some(original) = same_first_block.get(&file_key).filter(|_| possible_duplicate) {
+            trace!("duplicate file data found");
+            return Ok((file_len, original.clone()));
         }
+        writer.write_all(&held_data)?;
+        same_first_block.insert(file_key, added.clone());
+        Ok((file_len, added))
     }
 
     /// Compress the fragments that were under length, write to data, add to fragment table, clear
@@ -386,5 +411,43 @@ mod tests {
         let added_1 = data_writer.add_bytes(&bytes[..], &mut writer).unwrap();
         let added_2 = data_writer.add_bytes(&bytes[..], &mut writer).unwrap();
         assert_ne!(added_1, added_2);
+    }
+
+    /// Reader that always fails, to stop `add_bytes` before the end of a file
+    #[cfg(feature = "gzip")]
+    struct FailingReader;
+
+    #[cfg(feature = "gzip")]
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::Other.into())
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "gzip")]
+    fn test_hold_data_only_while_duplicate_is_possible() {
+        const BLOCK: usize = DEFAULT_BLOCK_SIZE as usize;
+        let same = [0xff_u8; BLOCK * 2];
+        let mut different = same;
+        for (i, byte) in different[BLOCK..].iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+
+        let mut data_writer = DataWriter::new(
+            &DefaultCompressor,
+            FilesystemCompressor::new(Compressor::Gzip, None).unwrap(),
+            DEFAULT_BLOCK_SIZE,
+            true,
+        );
+        let mut writer = Cursor::new(vec![]);
+        data_writer.add_bytes(&same[..], &mut writer).unwrap();
+        let original_len = writer.get_ref().len();
+
+        assert!(data_writer.add_bytes(same[..].chain(FailingReader), &mut writer).is_err());
+        assert_eq!(writer.get_ref().len(), original_len, "a possible duplicate is held");
+
+        assert!(data_writer.add_bytes(different[..].chain(FailingReader), &mut writer).is_err());
+        assert!(writer.get_ref().len() > original_len, "a different file is written directly");
     }
 }

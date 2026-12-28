@@ -1,4 +1,4 @@
-//! Lookups in `Squashfs` must give the same nodes and data as `FilesystemReader`
+//! Opening single paths must give the same nodes and data as reading the full image
 
 mod common;
 
@@ -24,23 +24,24 @@ where
 {
     let full =
         FilesystemReader::from_reader_with_offset_and_kind(open_image(), offset, kind()).unwrap();
-    let lazy = Squashfs::from_reader_with_offset_and_kind(open_image(), offset, kind()).unwrap();
+    let squashfs =
+        Squashfs::from_reader_with_offset_and_kind(open_image(), offset, kind()).unwrap();
 
     for expected in full.files() {
         let path = &expected.fullpath;
-        let node = lazy.open(path).unwrap();
+        let node = squashfs.open(path).unwrap();
         assert_same_node(&node, expected);
 
         match (&node.inner, &expected.inner) {
             (InnerNode::File(file), InnerNode::File(expected_file)) => {
                 let mut content = vec![];
-                lazy.file(file).reader().read_to_end(&mut content).unwrap();
+                squashfs.file(file).reader().read_to_end(&mut content).unwrap();
                 let mut expected_content = vec![];
                 full.file(expected_file).reader().read_to_end(&mut expected_content).unwrap();
                 assert!(content == expected_content, "{}: content differs", path.display());
             }
             (InnerNode::Dir(_), InnerNode::Dir(_)) => {
-                let mut children = lazy.read_dir(path).unwrap();
+                let mut children = squashfs.read_dir(path).unwrap();
                 children.sort();
                 let expected_children: Vec<_> =
                     full.files().filter(|node| node.fullpath.parent() == Some(path)).collect();
@@ -111,17 +112,17 @@ fn test_paths() {
     fs.push_dir("dir", NodeHeader::default()).unwrap();
     fs.push_file(Cursor::new(b"content"), "dir/file", NodeHeader::default()).unwrap();
     fs.push_symlink("dir", "link", NodeHeader::default()).unwrap();
-    let lazy = Squashfs::from_reader(Cursor::new(write_image(&mut fs))).unwrap();
+    let squashfs = Squashfs::from_reader(Cursor::new(write_image(&mut fs))).unwrap();
 
     for path in ["/dir/file", "dir/file", "./dir/../dir/file"] {
-        assert_eq!(lazy.open(path).unwrap().fullpath, Path::new("/dir/file"), "{path}");
+        assert_eq!(squashfs.open(path).unwrap().fullpath, Path::new("/dir/file"), "{path}");
     }
     for path in ["missing", "dir/missing", "dir/fil", "dir/file/child", "link/file"] {
-        assert!(matches!(lazy.open(path), Err(BackhandError::FileNotFound)), "{path}");
-        assert!(matches!(lazy.read_dir(path), Err(BackhandError::FileNotFound)), "{path}");
+        assert!(matches!(squashfs.open(path), Err(BackhandError::FileNotFound)), "{path}");
+        assert!(matches!(squashfs.read_dir(path), Err(BackhandError::FileNotFound)), "{path}");
     }
     for path in ["dir/file", "link"] {
-        assert!(matches!(lazy.read_dir(path), Err(BackhandError::UnexpectedInode)), "{path}");
+        assert!(matches!(squashfs.read_dir(path), Err(BackhandError::UnexpectedInode)), "{path}");
     }
 }
 
@@ -194,12 +195,12 @@ fn test_corrupt_images_do_not_panic() {
             let position = rng.usize(..corrupt.len());
             corrupt[position] = rng.u8(..);
         }
-        let Ok(lazy) = Squashfs::from_reader(Cursor::new(corrupt)) else { continue };
-        let _ = lazy.open("dir/file");
-        let _ = lazy.open("link");
-        let _ = lazy.read_dir("/");
-        let _ = lazy.read_dir("dir");
-        let _ = lazy.into_subtree("/");
+        let Ok(squashfs) = Squashfs::from_reader(Cursor::new(corrupt)) else { continue };
+        let _ = squashfs.open("dir/file");
+        let _ = squashfs.open("link");
+        let _ = squashfs.read_dir("/");
+        let _ = squashfs.read_dir("dir");
+        let _ = squashfs.into_subtree("/");
     }
 }
 
@@ -256,11 +257,14 @@ fn test_open_reads_only_part_of_the_tables() {
     FilesystemReader::from_reader(new_reader()).unwrap();
     let full_count = count.swap(0, Ordering::Relaxed);
 
-    let lazy = Squashfs::from_reader(new_reader()).unwrap();
-    assert_eq!(lazy.read_dir("dir25").unwrap().len(), 100);
-    let lazy_count = count.swap(0, Ordering::Relaxed);
-    assert!(lazy_count * 10 < full_count, "lazy: {lazy_count} bytes, full: {full_count} bytes");
+    let squashfs = Squashfs::from_reader(new_reader()).unwrap();
+    assert_eq!(squashfs.read_dir("dir25").unwrap().len(), 100);
+    let lookup_count = count.swap(0, Ordering::Relaxed);
+    assert!(
+        lookup_count * 10 < full_count,
+        "lookup: {lookup_count} bytes, full: {full_count} bytes"
+    );
 
-    lazy.open("dir25").unwrap();
+    squashfs.open("dir25").unwrap();
     assert_eq!(count.load(Ordering::Relaxed), 0, "the second lookup uses the decoded blocks");
 }

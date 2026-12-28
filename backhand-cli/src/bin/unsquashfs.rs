@@ -194,51 +194,6 @@ fn report_open_error(args: &Args, pb: &ProgressBar, e: BackhandError) {
     }
 }
 
-fn try_all_kinds(
-    file: &mut BufReader<File>,
-    offset: u64,
-    path_filter: &Path,
-    pb: &ProgressBar,
-    quiet: bool,
-) -> Result<(Kind, &'static str), String> {
-    let mut errors = Vec::new();
-
-    for &kind_name in AVAILABLE_KINDS {
-        if let Ok(kind) = Kind::from_target(kind_name) {
-            file.seek(SeekFrom::Start(0)).map_err(|e| format!("Failed to seek: {}", e))?;
-
-            let success = {
-                let result =
-                    create_subtree_from_kind(&mut *file, offset, kind.clone(), path_filter);
-                match result {
-                    // The kind is correct if only the path is missing
-                    Ok(_) | Err(BackhandError::FileNotFound) => true,
-                    Err(e) => {
-                        errors.push((kind_name, e));
-                        false
-                    }
-                }
-            };
-
-            if success {
-                file.seek(SeekFrom::Start(0)).map_err(|e| format!("Failed to seek back: {}", e))?;
-                return Ok((kind, kind_name));
-            }
-        }
-    }
-
-    // Only emit errors if we failed to detect any kind
-    if !quiet {
-        pb.finish_and_clear();
-        let red_bold: console::Style = console::Style::new().red().bold();
-        for (kind_name, e) in errors {
-            eprintln!("{:>16} {}: {}", red_bold.apply_to("Failed"), kind_name, e);
-        }
-    }
-
-    Err("Could not detect kind".to_string())
-}
-
 fn handle_with_kind<'a>(
     args: &mut Args,
     file: &'a mut BufReader<File>,
@@ -284,12 +239,12 @@ fn handle_with_kind<'a>(
     }
 }
 
-fn handle_auto_detect_kind<'a>(
+fn handle_auto_detect_kind(
     args: &Args,
-    file: &'a mut BufReader<File>,
+    file: &File,
     pb: &ProgressBar,
     blue_bold: &console::Style,
-) -> Result<(Box<dyn FilesystemReaderTrait + 'a>, Kind), ExitCode> {
+) -> Result<(Box<dyn FilesystemReaderTrait>, Kind), ExitCode> {
     if !args.quiet {
         pb.enable_steady_tick(Duration::from_millis(120));
         let line = format!("{:>14}", blue_bold.apply_to("Auto-detecting kind"));
@@ -303,34 +258,48 @@ fn handle_auto_detect_kind<'a>(
         return Err(ExitCode::FAILURE);
     }
 
-    match try_all_kinds(file, args.offset, &args.path_filter, pb, args.quiet) {
-        Ok((detected_kind, kind_name)) => {
-            if !args.quiet {
-                let line = format!("{:>16} {}", blue_bold.apply_to("Detected kind"), kind_name);
-                pb.finish_and_clear();
-                pb.println(line);
-            }
-
-            match create_subtree_from_kind(
-                file,
-                args.offset,
-                detected_kind.clone(),
-                &args.path_filter,
-            ) {
-                Ok(filesystem) => Ok((filesystem, detected_kind)),
-                Err(e) => {
-                    report_open_error(args, pb, e);
-                    Err(ExitCode::FAILURE)
+    let mut errors = vec![];
+    for &kind_name in AVAILABLE_KINDS {
+        let kind = Kind::from_target(kind_name).expect("each available kind is a valid target");
+        match open_with_kind(file, args, kind.clone()) {
+            Ok(filesystem) => {
+                if !args.quiet {
+                    let line = format!("{:>16} {}", blue_bold.apply_to("Detected kind"), kind_name);
+                    pb.finish_and_clear();
+                    pb.println(line);
                 }
+                return Ok((filesystem, kind));
             }
-        }
-        Err(e) => {
-            if !args.quiet {
-                error(pb, &e);
+            // The kind is correct, but the path is missing
+            Err(e @ BackhandError::FileNotFound) => {
+                report_open_error(args, pb, e);
+                return Err(ExitCode::FAILURE);
             }
-            Err(ExitCode::FAILURE)
+            Err(e) => errors.push((kind_name, e)),
         }
     }
+
+    if !args.quiet {
+        pb.finish_and_clear();
+        let red_bold: console::Style = console::Style::new().red().bold();
+        for (kind_name, e) in errors {
+            eprintln!("{:>16} {}: {}", red_bold.apply_to("Failed"), kind_name, e);
+        }
+        error(pb, "Could not detect kind");
+    }
+    Err(ExitCode::FAILURE)
+}
+
+fn open_with_kind(
+    file: &File,
+    args: &Args,
+    kind: Kind,
+) -> Result<Box<dyn FilesystemReaderTrait>, BackhandError> {
+    // The clone shares its position with `file`, and an attempt with a different kind moves it
+    let mut file = file.try_clone()?;
+    file.rewind()?;
+    let reader = BufReader::with_capacity(DEFAULT_BLOCK_SIZE as usize, file);
+    create_subtree_from_kind(reader, args.offset, kind, &args.path_filter)
 }
 
 fn main() -> ExitCode {
@@ -397,7 +366,7 @@ fn main() -> ExitCode {
             Err(exit_code) => return exit_code,
         }
     } else {
-        match handle_auto_detect_kind(&args, &mut file, &pb, &blue_bold) {
+        match handle_auto_detect_kind(&args, file.get_ref(), &pb, &blue_bold) {
             Ok(result) => result,
             Err(exit_code) => return exit_code,
         }
@@ -431,37 +400,11 @@ fn process_filesystem(
         pb.finish_with_message(line);
     }
 
-    // if we can find a parent, then a filter must be applied and the exact parent dirs must be
-    // found above it
-    let mut files: Vec<BackhandNode> = vec![];
-    if args.path_filter.parent().is_some() {
-        let mut current = PathBuf::new();
-        current.push("/");
-        for part in args.path_filter.iter() {
-            current.push(part);
-            if let Some(exact) = filesystem.files().into_iter().find(|a| a.fullpath == current) {
-                files.push(exact);
-            } else {
-                if !args.quiet {
-                    error(&pb, "Invalid --path-filter, path doesn't exist");
-                }
-                return ExitCode::FAILURE;
-            }
-        }
-        // remove the final node, this is a file and will be caught in the following statement
-        files.pop();
-    }
-
-    // gather all files and dirs
-    let nodes = files
-        .into_iter()
-        .chain(filesystem.files().filter(|a| a.fullpath.starts_with(&args.path_filter)));
-
     // extract or list
     if args.list {
-        list(nodes);
+        list(filesystem.files());
     } else {
-        let all_nodes: Vec<BackhandNode> = nodes.collect();
+        let all_nodes: Vec<BackhandNode> = filesystem.files().collect();
         // This could be expensive, only pass this in when not quiet
         let n_nodes = if !args.quiet { Some(all_nodes.len()) } else { None };
 

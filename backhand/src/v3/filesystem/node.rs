@@ -12,7 +12,7 @@ use super::super::inode::{BasicFile, ExtendedFile, InodeHeader, InodeInner};
 use super::normalize_squashfs_path;
 use super::reader::FilesystemReaderFile;
 use crate::error::BackhandError;
-use crate::v3::unix_string::OsStringExt;
+use crate::v4::unix_string::OsStringExt;
 
 /// The `gid` of an inode that has the same group id as user id
 const GID_IS_UID: u16 = 255;

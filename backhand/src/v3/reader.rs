@@ -1,7 +1,6 @@
 //! Reader traits
 
-use no_std_io2::io::Seek;
-use std::io::{BufRead, Cursor, SeekFrom, Write};
+use std::io::{Cursor, SeekFrom};
 
 use deku::prelude::*;
 
@@ -12,14 +11,7 @@ use super::squashfs::SuperBlock;
 use super::{fragment, metadata};
 use crate::error::BackhandError;
 use crate::kinds::Kind;
-
-/// Pseudo-Trait for BufRead + Seek
-pub trait BufReadSeek: BufRead + Seek + Send {}
-impl<T: BufRead + Seek + Send> BufReadSeek for T {}
-
-/// Pseudo-Trait for Write + Seek
-pub trait WriteSeek: Write + Seek {}
-impl<T: Write + Seek> WriteSeek for T {}
+use crate::v4::reader::BufReadSeek;
 
 impl<T: BufReadSeek> SquashFsReader for T {}
 

@@ -10,6 +10,5 @@ pub mod inode;
 pub mod metadata;
 pub mod reader;
 pub mod squashfs;
-pub mod unix_string;
 
 pub use squashfs::V3;

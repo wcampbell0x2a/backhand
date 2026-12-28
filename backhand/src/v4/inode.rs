@@ -13,6 +13,9 @@ use crate::v4::entry::Entry;
 use crate::v4::metadata::MetadataWriter;
 use crate::v4::squashfs::SuperBlock;
 
+/// Maximum length of a symlink target in bytes, the same as in squashfs-tools
+pub(crate) const SYMLINK_TARGET_SIZE_MAX: u32 = 65_535;
+
 #[derive(Debug, DekuRead, DekuWrite, Clone, PartialEq, Eq)]
 #[deku(ctx = "bytes_used: u64, block_size: u32, block_log: u16, type_endian: deku::ctx::Endian")]
 #[deku(endian = "type_endian")]
@@ -233,7 +236,7 @@ fn block_count(block_size: u32, block_log: u16, fragment: u32, file_size: u64) -
 #[deku(endian = "endian", ctx = "endian: deku::ctx::Endian")]
 pub struct BasicSymlink {
     pub link_count: u32,
-    #[deku(assert = "*target_size < 256")]
+    #[deku(assert = "*target_size <= SYMLINK_TARGET_SIZE_MAX")]
     pub target_size: u32,
     #[deku(count = "target_size")]
     pub target_path: Vec<u8>,
@@ -278,7 +281,7 @@ pub struct IPCNode {
 #[deku(endian = "endian", ctx = "endian: deku::ctx::Endian")]
 pub struct ExtendedSymlink {
     pub link_count: u32,
-    #[deku(assert = "*target_size < 256")]
+    #[deku(assert = "*target_size <= SYMLINK_TARGET_SIZE_MAX")]
     pub target_size: u32,
     #[deku(count = "target_size")]
     pub target_path: Vec<u8>,
@@ -324,4 +327,54 @@ pub struct ExtendedDeviceSpecialFile {
 pub struct ExtendedIPCNode {
     pub link_count: u32,
     pub xattr_index: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use deku::ctx::Endian;
+
+    use super::*;
+
+    /// Bytes of a basic symlink inode with a target of `target_size` bytes
+    fn symlink_bytes(target_size: u32) -> Vec<u8> {
+        let link_count = 1_u32.to_le_bytes();
+        let target = vec![b'a'; target_size as usize];
+        [&link_count[..], &target_size.to_le_bytes(), &target].concat()
+    }
+
+    #[test]
+    fn symlink_target_size_limit() {
+        for target_size in [0, 255, 256, 4095, SYMLINK_TARGET_SIZE_MAX] {
+            let basic_bytes = symlink_bytes(target_size);
+            let mut cursor = Cursor::new(&basic_bytes);
+            let basic =
+                BasicSymlink::from_reader_with_ctx(&mut Reader::new(&mut cursor), Endian::Little)
+                    .unwrap();
+            assert_eq!(basic.target_path, vec![b'a'; target_size as usize]);
+
+            let extended_bytes = [&basic_bytes[..], &7_u32.to_le_bytes()].concat();
+            let mut cursor = Cursor::new(&extended_bytes);
+            let extended = ExtendedSymlink::from_reader_with_ctx(
+                &mut Reader::new(&mut cursor),
+                Endian::Little,
+            )
+            .unwrap();
+            assert_eq!(extended.target_path, basic.target_path);
+            assert_eq!(extended.xattr_index, 7);
+        }
+    }
+
+    #[test]
+    fn symlink_target_over_limit_is_an_error() {
+        let bytes = [symlink_bytes(SYMLINK_TARGET_SIZE_MAX + 1), vec![0; 4]].concat();
+        let mut cursor = Cursor::new(&bytes);
+        let basic =
+            BasicSymlink::from_reader_with_ctx(&mut Reader::new(&mut cursor), Endian::Little);
+        assert!(matches!(basic, Err(DekuError::Assertion(_))));
+
+        let mut cursor = Cursor::new(&bytes);
+        let extended =
+            ExtendedSymlink::from_reader_with_ctx(&mut Reader::new(&mut cursor), Endian::Little);
+        assert!(matches!(extended, Err(DekuError::Assertion(_))));
+    }
 }

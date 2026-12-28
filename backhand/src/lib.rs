@@ -9,7 +9,8 @@
 //!
 //! ### Reading
 //! For reading an image and extracting its details and contents, use
-//! [`FilesystemReader::from_reader`].
+//! [`FilesystemReader::from_reader`]. To read only a few files from a large image, use
+//! [`LazyFilesystemReader::from_reader`].
 //!
 //! ### Writing
 //! For creating a modified or new image, use [`FilesystemWriter::from_fs_reader`].
@@ -79,6 +80,7 @@ pub use crate::v3::V3;
 pub use crate::v4::V4;
 pub use crate::v4::data::DataSize;
 pub use crate::v4::export::Export;
+pub use crate::v4::filesystem::lazy_reader::LazyFilesystemReader;
 pub use crate::v4::filesystem::node::{
     InnerNode, LazyFile, Node, NodeHeader, SquashfsBlockDevice, SquashfsCharacterDevice,
     SquashfsDir, SquashfsFileReader, SquashfsFileWriter, SquashfsSymlink,

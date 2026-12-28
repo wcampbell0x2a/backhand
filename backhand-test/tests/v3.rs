@@ -130,6 +130,13 @@ fn test_v3_lookup() {
 }
 
 #[test]
+fn test_v3_default_kind() {
+    common::download_asset("v3_le_more");
+    let file = BufReader::new(File::open("test-assets/test_v3_more/test_v3.sqfs").unwrap());
+    assert_eq!(FilesystemReader::from_reader(file).unwrap().files().count(), 9);
+}
+
+#[test]
 #[cfg(feature = "v3")]
 fn test_v3_more_deep_directory_structure() {
     use backhand::kind::LE_V3_0;

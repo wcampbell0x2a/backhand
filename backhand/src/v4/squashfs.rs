@@ -7,7 +7,7 @@ use std::sync::{Mutex, RwLock};
 use deku::prelude::*;
 
 use crate::error::BackhandError;
-use crate::kinds::Kind;
+use crate::kinds::{InnerKind, Kind, LE_V4_0};
 use crate::traits::squashfs::{
     DirLocation, GenericSquashfs, InodeRef, ListingEntry, RepeatedDir, SquashfsVersion, Tables,
 };
@@ -236,6 +236,7 @@ impl<'b> SquashfsVersion<'b> for V4 {
     type Blocks = V4Blocks;
     type FilesystemReader = FilesystemReader<'b>;
 
+    const DEFAULT_KIND: InnerKind = LE_V4_0;
     const REPEATED_DIR: RepeatedDir = RepeatedDir::Error;
 
     fn superblock_and_compression_options<R>(

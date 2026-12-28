@@ -11,7 +11,7 @@ use deku::DekuError;
 use solana_nohash_hasher::{IntMap, IntSet};
 
 use crate::error::BackhandError;
-use crate::kinds::{Kind, LE_V4_0};
+use crate::kinds::{InnerKind, Kind};
 use crate::traits::block_reader::{BlockReaderVersion, FilesystemReaderFile};
 use crate::traits::filesystem::FilesystemReaderTrait;
 use crate::traits::types::Compressor;
@@ -33,6 +33,9 @@ pub trait SquashfsVersion<'b>: Sized {
     /// Reads the data of files
     type Blocks: BlockReaderVersion<'b, System = Self::FilesystemReader>;
     type FilesystemReader;
+
+    /// Kind to use when the caller does not give one
+    const DEFAULT_KIND: InnerKind;
 
     /// What to do with a directory that is in the tree more than one time
     const REPEATED_DIR: RepeatedDir;
@@ -225,7 +228,7 @@ impl<'b, V: SquashfsVersion<'b>> GenericSquashfs<'b, V> {
         V::superblock_and_compression_options(reader, kind)
     }
 
-    /// Open an image of the default kind [`crate::kind::LE_V4_0`], which starts at offset `0`
+    /// Open an image that starts at offset `0`, and has the kind [`SquashfsVersion::DEFAULT_KIND`]
     pub fn from_reader<R>(reader: R) -> Result<Self, BackhandError>
     where
         R: BufReadSeek + 'b,
@@ -238,7 +241,7 @@ impl<'b, V: SquashfsVersion<'b>> GenericSquashfs<'b, V> {
     where
         R: BufReadSeek + 'b,
     {
-        Self::from_reader_with_offset_and_kind(reader, offset, Kind::from_inner(LE_V4_0))
+        Self::from_reader_with_offset_and_kind(reader, offset, Kind::from_inner(V::DEFAULT_KIND))
     }
 
     /// Same as [`Self::from_reader_with_offset`], but with a custom `kind`

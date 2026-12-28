@@ -8,7 +8,7 @@ use deku::prelude::*;
 
 use crate::Flags;
 use crate::error::BackhandError;
-use crate::kinds::Kind;
+use crate::kinds::{InnerKind, Kind, LE_V3_0};
 use crate::traits::squashfs::{
     DirLocation, GenericSquashfs, InodeRef, ListingEntry, RepeatedDir, SquashfsVersion, Tables,
 };
@@ -162,6 +162,7 @@ impl<'b> SquashfsVersion<'b> for V3 {
     type Blocks = V3Blocks;
     type FilesystemReader = FilesystemReader<'b>;
 
+    const DEFAULT_KIND: InnerKind = LE_V3_0;
     const REPEATED_DIR: RepeatedDir = RepeatedDir::Skip;
 
     fn superblock_and_compression_options<R>(

@@ -30,6 +30,14 @@ impl<R: BufReadSeek> SquashfsReaderWithOffset<R> {
         io.seek(SeekFrom::Start(offset))?;
         Ok(Self { io, offset })
     }
+
+    /// Box `io`, and use [`Self`] only if there is an `offset`
+    pub fn boxed<'b>(io: R, offset: u64) -> std::io::Result<Box<dyn BufReadSeek + 'b>>
+    where
+        R: 'b,
+    {
+        if offset == 0 { Ok(Box::new(io)) } else { Ok(Box::new(Self::new(io, offset)?)) }
+    }
 }
 
 impl<R> BufRead for SquashfsReaderWithOffset<R>

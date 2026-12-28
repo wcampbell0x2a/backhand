@@ -91,6 +91,43 @@ pub struct SuperBlock {
 pub const NOT_SET: u64 = 0xffff_ffff_ffff_ffff;
 
 impl SuperBlock {
+    /// Return an error if the image or one of its tables is after `total_length`
+    pub(crate) fn check_positions(&self, total_length: u64) -> Result<(), BackhandError> {
+        if self.bytes_used > total_length {
+            error!("corrupted or invalid bytes_used");
+            return Err(BackhandError::CorruptedOrInvalidSquashfs);
+        }
+
+        // check required fields
+        if self.id_table > total_length {
+            error!("corrupted or invalid id_table");
+            return Err(BackhandError::CorruptedOrInvalidSquashfs);
+        }
+        if self.inode_table > total_length {
+            error!("corrupted or invalid inode_table");
+            return Err(BackhandError::CorruptedOrInvalidSquashfs);
+        }
+        if self.dir_table > total_length {
+            error!("corrupted or invalid dir_table");
+            return Err(BackhandError::CorruptedOrInvalidSquashfs);
+        }
+
+        // check optional fields
+        if self.xattr_table != NOT_SET && self.xattr_table > total_length {
+            error!("corrupted or invalid xattr_table");
+            return Err(BackhandError::CorruptedOrInvalidSquashfs);
+        }
+        if self.frag_table != NOT_SET && self.frag_table > total_length {
+            error!("corrupted or invalid frag_table");
+            return Err(BackhandError::CorruptedOrInvalidSquashfs);
+        }
+        if self.export_table != NOT_SET && self.export_table > total_length {
+            error!("corrupted or invalid export_table");
+            return Err(BackhandError::CorruptedOrInvalidSquashfs);
+        }
+        Ok(())
+    }
+
     /// flag value
     pub fn inodes_uncompressed(&self) -> bool {
         self.flags & Flags::InodesStoredUncompressed as u16 != 0
@@ -303,12 +340,7 @@ impl<'b> Squashfs<'b> {
         offset: u64,
         kind: Kind,
     ) -> Result<Self, BackhandError> {
-        let reader: Box<dyn BufReadSeek + 'b> = if offset == 0 {
-            Box::new(reader)
-        } else {
-            let reader = SquashfsReaderWithOffset::new(reader, offset)?;
-            Box::new(reader)
-        };
+        let reader = SquashfsReaderWithOffset::boxed(reader, offset)?;
         Self::inner_from_reader_with_offset_and_kind(reader, kind)
     }
 
@@ -322,38 +354,7 @@ impl<'b> Squashfs<'b> {
         // Check if legal image
         let total_length = reader.seek(SeekFrom::End(0))?;
         reader.rewind()?;
-        if superblock.bytes_used > total_length {
-            error!("corrupted or invalid bytes_used");
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
-
-        // check required fields
-        if superblock.id_table > total_length {
-            error!("corrupted or invalid xattr_table");
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
-        if superblock.inode_table > total_length {
-            error!("corrupted or invalid inode_table");
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
-        if superblock.dir_table > total_length {
-            error!("corrupted or invalid dir_table");
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
-
-        // check optional fields
-        if superblock.xattr_table != NOT_SET && superblock.xattr_table > total_length {
-            error!("corrupted or invalid frag_table");
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
-        if superblock.frag_table != NOT_SET && superblock.frag_table > total_length {
-            error!("corrupted or invalid frag_table");
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
-        if superblock.export_table != NOT_SET && superblock.export_table > total_length {
-            error!("corrupted or invalid export_table");
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
+        superblock.check_positions(total_length)?;
 
         // Read all fields from filesystem to make a Squashfs
         info!("Reading Inodes");
@@ -475,13 +476,7 @@ impl<'b> Squashfs<'b> {
         }
 
         let bytes = &block[block_offset..][..file_size as usize - 3];
-        let mut dirs = vec![];
-        // Read until we fail to turn bytes into `T`
-        let mut cursor = Cursor::new(bytes);
-        let mut container = Reader::new(&mut cursor);
-        while let Ok(t) = Dir::from_reader_with_ctx(&mut container, self.kind.inner.type_endian) {
-            dirs.push(t);
-        }
+        let dirs = Dir::read_listing(bytes, self.kind.inner.type_endian);
 
         trace!("finish");
         Ok(Some(dirs))
@@ -535,52 +530,11 @@ impl<'b> Squashfs<'b> {
                     let header = found_inode.header;
                     fullpath.push(entry.name()?);
 
-                    let inner: InnerNode<SquashfsFileReader> = match entry.t {
-                        // BasicDirectory, ExtendedDirectory
-                        InodeId::BasicDirectory | InodeId::ExtendedDirectory => {
-                            // its a dir, extract all children inodes
-                            self.extract_dir(
-                                fullpath,
-                                root,
-                                found_inode,
-                                &self.id,
-                                visited_inodes,
-                            )?;
-                            InnerNode::Dir(SquashfsDir::default())
-                        }
-                        // Basic or Extended File
-                        InodeId::BasicFile | InodeId::ExtendedFile => {
-                            let inner = match &found_inode.inner {
-                                InodeInner::BasicFile(file) => {
-                                    SquashfsFileReader::Basic(file.clone())
-                                }
-                                InodeInner::ExtendedFile(file) => {
-                                    SquashfsFileReader::Extended(file.clone())
-                                }
-                                _ => return Err(BackhandError::UnexpectedInode),
-                            };
-                            InnerNode::File(inner)
-                        }
-                        // Basic or Extended Symlink
-                        InodeId::BasicSymlink | InodeId::ExtendedSymlink => {
-                            let link = self.symlink_target_path(found_inode)?;
-                            InnerNode::Symlink(SquashfsSymlink { link })
-                        }
-                        // Basic or Extended CharacterDevice
-                        InodeId::BasicCharacterDevice | InodeId::ExtendedCharacterDevice => {
-                            let device_number = Self::char_device_number(found_inode)?;
-                            InnerNode::CharacterDevice(SquashfsCharacterDevice { device_number })
-                        }
-                        // Basic or Extended BlockDevice
-                        InodeId::BasicBlockDevice | InodeId::ExtendedBlockDevice => {
-                            let device_number = Self::block_device_number(found_inode)?;
-                            InnerNode::BlockDevice(SquashfsBlockDevice { device_number })
-                        }
-                        InodeId::BasicNamedPipe | InodeId::ExtendedNamedPipe => {
-                            InnerNode::NamedPipe
-                        }
-                        InodeId::BasicSocket | InodeId::ExtendedSocket => InnerNode::Socket,
-                    };
+                    if entry.t.into_base_type() == InodeId::BasicDirectory {
+                        // its a dir, extract all children inodes
+                        self.extract_dir(fullpath, root, found_inode, &self.id, visited_inodes)?;
+                    }
+                    let inner = Self::inner_node(entry.t, found_inode)?;
                     let mut node = Node::new(
                         fullpath.clone(),
                         NodeHeader::from_inode(header, id_table)?,
@@ -596,11 +550,46 @@ impl<'b> Squashfs<'b> {
         Ok(())
     }
 
+    /// Convert `inode` into the node that `entry_type` says it is
+    pub(crate) fn inner_node(
+        entry_type: InodeId,
+        inode: &Inode,
+    ) -> Result<InnerNode<SquashfsFileReader>, BackhandError> {
+        let inner = match entry_type {
+            InodeId::BasicDirectory | InodeId::ExtendedDirectory => {
+                InnerNode::Dir(SquashfsDir::default())
+            }
+            InodeId::BasicFile | InodeId::ExtendedFile => {
+                let file = match &inode.inner {
+                    InodeInner::BasicFile(file) => SquashfsFileReader::Basic(file.clone()),
+                    InodeInner::ExtendedFile(file) => SquashfsFileReader::Extended(file.clone()),
+                    _ => return Err(BackhandError::UnexpectedInode),
+                };
+                InnerNode::File(file)
+            }
+            InodeId::BasicSymlink | InodeId::ExtendedSymlink => {
+                let link = Self::symlink_target_path(inode)?;
+                InnerNode::Symlink(SquashfsSymlink { link })
+            }
+            InodeId::BasicCharacterDevice | InodeId::ExtendedCharacterDevice => {
+                let device_number = Self::char_device_number(inode)?;
+                InnerNode::CharacterDevice(SquashfsCharacterDevice { device_number })
+            }
+            InodeId::BasicBlockDevice | InodeId::ExtendedBlockDevice => {
+                let device_number = Self::block_device_number(inode)?;
+                InnerNode::BlockDevice(SquashfsBlockDevice { device_number })
+            }
+            InodeId::BasicNamedPipe | InodeId::ExtendedNamedPipe => InnerNode::NamedPipe,
+            InodeId::BasicSocket | InodeId::ExtendedSocket => InnerNode::Socket,
+        };
+        Ok(inner)
+    }
+
     /// Symlink target path
     ///
     /// # Returns
     /// `Ok(target_path)`
-    fn symlink_target_path(&self, inode: &Inode) -> Result<PathBuf, BackhandError> {
+    fn symlink_target_path(inode: &Inode) -> Result<PathBuf, BackhandError> {
         let target_path = match &inode.inner {
             InodeInner::BasicSymlink(basic_sym) => Some(&basic_sym.target_path),
             InodeInner::ExtendedSymlink(ext_sym) => Some(&ext_sym.target_path),

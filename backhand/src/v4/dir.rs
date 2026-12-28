@@ -4,8 +4,10 @@
 //! with references back to the inodes that describe those entries.
 
 use std::ffi::OsStr;
+use std::io::Cursor;
 use std::path::{Component, Path};
 
+use deku::ctx::Endian;
 use deku::prelude::*;
 
 use crate::error::BackhandError;
@@ -39,6 +41,18 @@ impl Dir {
             inode_num: lowest_inode,
             dir_entries: vec![],
         }
+    }
+
+    /// Parse all headers, with their entries, from the listing of one directory
+    pub(crate) fn read_listing(bytes: &[u8], type_endian: Endian) -> Vec<Self> {
+        let mut dirs = vec![];
+        // Read until we fail to turn bytes into `Dir`
+        let mut cursor = Cursor::new(bytes);
+        let mut container = Reader::new(&mut cursor);
+        while let Ok(dir) = Self::from_reader_with_ctx(&mut container, type_endian) {
+            dirs.push(dir);
+        }
+        dirs
     }
 
     pub fn push(&mut self, entry: DirEntry) {

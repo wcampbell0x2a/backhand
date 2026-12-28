@@ -4,7 +4,7 @@
 /// stat/open, even though userspace readers tolerate it.
 use std::io::Cursor;
 
-use backhand::SquashfsFileReader;
+use backhand::FileInode;
 use backhand::v4::filesystem::node::InnerNode;
 use backhand::{FilesystemReader, FilesystemWriter, NodeHeader};
 use test_log::test;
@@ -22,7 +22,7 @@ fn test_empty_file_has_no_fragment_ref() {
 
     let fs = FilesystemReader::from_reader(image).unwrap();
     let node = fs.files().find(|n| n.fullpath.to_string_lossy() == "/empty").unwrap();
-    let InnerNode::File(SquashfsFileReader::Basic(basic)) = &node.inner else {
+    let InnerNode::File(FileInode::Basic(basic)) = &node.inner else {
         panic!("expected basic file inode");
     };
     assert_eq!(basic.file_size, 0);

@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use backhand::kind::{self, Kind};
 use backhand::{
-    BackhandError, BufReadSeek, FilesystemReader, FilesystemWriter, InnerNode, Node, NodeHeader,
-    Squashfs, SquashfsBlockDevice, SquashfsCharacterDevice, SquashfsDir, SquashfsFileReader,
+    BackhandError, BufReadSeek, FileInode, FilesystemReader, FilesystemWriter, InnerNode, Node,
+    NodeHeader, Squashfs, SquashfsBlockDevice, SquashfsCharacterDevice, SquashfsDir,
     SquashfsSymlink,
 };
 
@@ -55,7 +55,7 @@ where
     }
 }
 
-fn assert_same_node(node: &Node<SquashfsFileReader>, expected: &Node<SquashfsFileReader>) {
+fn assert_same_node(node: &Node<FileInode>, expected: &Node<FileInode>) {
     assert_eq!(node.fullpath, expected.fullpath);
     assert_eq!(node.header, expected.header, "{}", expected.fullpath.display());
     assert_eq!(node.inner, expected.inner, "{}", expected.fullpath.display());

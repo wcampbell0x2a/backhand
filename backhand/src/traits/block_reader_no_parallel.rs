@@ -63,13 +63,13 @@ impl<'a, 'b, V: BlockReaderVersion<'b>> SquashfsRawData<'a, 'b, V> {
     }
 
     #[inline]
-    pub fn into_reader(self) -> SquashfsReadFile<'a, 'b, V> {
-        SquashfsReadFile::new(self)
+    pub fn into_reader(self) -> FileReader<'a, 'b, V> {
+        FileReader::new(self)
     }
 }
 
 /// A [`Read`] + [`Seek`] handle over one file's decompressed contents
-pub struct SquashfsReadFile<'a, 'b, V: BlockReaderVersion<'b>> {
+pub struct FileReader<'a, 'b, V: BlockReaderVersion<'b>> {
     raw_data: SquashfsRawData<'a, 'b, V>,
     buf_read: Vec<u8>,
     buf_decompress: Vec<u8>,
@@ -78,7 +78,7 @@ pub struct SquashfsReadFile<'a, 'b, V: BlockReaderVersion<'b>> {
     cursor_pos: u64,
 }
 
-impl<'a, 'b, V: BlockReaderVersion<'b>> SquashfsReadFile<'a, 'b, V> {
+impl<'a, 'b, V: BlockReaderVersion<'b>> FileReader<'a, 'b, V> {
     fn new(raw_data: SquashfsRawData<'a, 'b, V>) -> Self {
         let block_size = V::block_size(raw_data.system) as usize;
         Self {
@@ -124,7 +124,7 @@ impl<'a, 'b, V: BlockReaderVersion<'b>> SquashfsReadFile<'a, 'b, V> {
     }
 }
 
-impl<'b, V: BlockReaderVersion<'b>> Read for SquashfsReadFile<'_, 'b, V> {
+impl<'b, V: BlockReaderVersion<'b>> Read for FileReader<'_, 'b, V> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         // file was fully consumed
@@ -141,7 +141,7 @@ impl<'b, V: BlockReaderVersion<'b>> Read for SquashfsReadFile<'_, 'b, V> {
     }
 }
 
-impl<'b, V: BlockReaderVersion<'b>> Seek for SquashfsReadFile<'_, 'b, V> {
+impl<'b, V: BlockReaderVersion<'b>> Seek for FileReader<'_, 'b, V> {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         let file_len = self.file_len64();
         let new_pos = u64::try_from(match pos {

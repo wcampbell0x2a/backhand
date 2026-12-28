@@ -13,8 +13,7 @@ use std::path::Path;
 use std::process::Command;
 
 use backhand::{
-    DEFAULT_BLOCK_SIZE, FilesystemReader, FilesystemWriter, InnerNode, NodeHeader,
-    SquashfsFileReader,
+    DEFAULT_BLOCK_SIZE, FileInode, FilesystemReader, FilesystemWriter, InnerNode, NodeHeader,
 };
 
 const BLOCK: usize = DEFAULT_BLOCK_SIZE as usize;
@@ -78,7 +77,7 @@ fn copy_image(image: &[u8]) -> Vec<u8> {
 }
 
 /// Return the inode and the content of the file named `name`
-fn read_file(image: &[u8], name: &str) -> (SquashfsFileReader, Vec<u8>) {
+fn read_file(image: &[u8], name: &str) -> (FileInode, Vec<u8>) {
     let reader = FilesystemReader::from_reader(Cursor::new(image)).unwrap();
     let node =
         reader.files().find(|node| node.fullpath.file_name().is_some_and(|n| n == name)).unwrap();
@@ -88,7 +87,7 @@ fn read_file(image: &[u8], name: &str) -> (SquashfsFileReader, Vec<u8>) {
     (file.clone(), content)
 }
 
-fn hole_count(file: &SquashfsFileReader) -> usize {
+fn hole_count(file: &FileInode) -> usize {
     file.block_sizes().iter().filter(|size| size.size() == 0).count()
 }
 
@@ -99,8 +98,8 @@ fn assert_round_trip(content: &[u8]) {
     assert!(read == content, "content changed, len {}", content.len());
     assert_eq!(file.sparse(), expected_sparse(content));
     match (&file, expected_sparse(content)) {
-        (SquashfsFileReader::Basic(_), 0) => {}
-        (SquashfsFileReader::Extended(extended), 1..) => assert_eq!(extended.link_count, 1),
+        (FileInode::Basic(_), 0) => {}
+        (FileInode::Extended(extended), 1..) => assert_eq!(extended.link_count, 1),
         (file, sparse) => panic!("wrong inode type for sparse {sparse}: {file:?}"),
     }
 
@@ -143,7 +142,7 @@ fn test_all_zero_file_caps_sparse() {
 fn test_no_zero_blocks_stays_basic() {
     let content = make_content(&[Block::Data, Block::Data], 7, Block::Data);
     let (file, _) = read_file(&write_image(&content), FILE_NAME);
-    assert!(matches!(file, SquashfsFileReader::Basic(_)));
+    assert!(matches!(file, FileInode::Basic(_)));
     assert_round_trip(&content);
 }
 
@@ -151,7 +150,7 @@ fn test_no_zero_blocks_stays_basic() {
 fn test_zero_file_smaller_than_block_is_fragment() {
     let content = vec![0; BLOCK - 1];
     let (file, _) = read_file(&write_image(&content), FILE_NAME);
-    assert!(matches!(file, SquashfsFileReader::Basic(_)));
+    assert!(matches!(file, FileInode::Basic(_)));
     assert_eq!(hole_count(&file), 0);
     assert_round_trip(&content);
 }

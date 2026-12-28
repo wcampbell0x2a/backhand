@@ -10,7 +10,7 @@ use super::super::data::DataSize;
 use super::super::id::Id;
 use super::super::inode::{BasicFile, ExtendedFile, InodeHeader, InodeInner};
 use super::normalize_squashfs_path;
-use super::reader::FilesystemReaderFile;
+use super::reader::FileHandle;
 use crate::error::BackhandError;
 use crate::v4::unix_string::OsStringExt;
 
@@ -92,7 +92,7 @@ impl<T> Node<T> {
 /// Filesystem node
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InnerNode<T> {
-    /// Either [`SquashfsFileReader`] or [`SquashfsFileWriter`]
+    /// Either [`FileInode`] or [`FileSource`]
     File(T),
     Symlink(SquashfsSymlink),
     Dir(SquashfsDir),
@@ -102,7 +102,7 @@ pub enum InnerNode<T> {
     Socket,
 }
 
-impl From<InodeInner> for InnerNode<SquashfsFileReader> {
+impl From<InodeInner> for InnerNode<FileInode> {
     fn from(inode: InodeInner) -> Self {
         let symlink = |target_path| {
             Self::Symlink(SquashfsSymlink { link: OsString::from_vec(target_path).into() })
@@ -114,8 +114,8 @@ impl From<InodeInner> for InnerNode<SquashfsFileReader> {
             InodeInner::BasicDirectory(_) | InodeInner::ExtendedDirectory(_) => {
                 Self::Dir(SquashfsDir::default())
             }
-            InodeInner::BasicFile(file) => Self::File(SquashfsFileReader::Basic(file)),
-            InodeInner::ExtendedFile(file) => Self::File(SquashfsFileReader::Extended(file)),
+            InodeInner::BasicFile(file) => Self::File(FileInode::Basic(file)),
+            InodeInner::ExtendedFile(file) => Self::File(FileInode::Extended(file)),
             InodeInner::BasicSymlink(inode) => symlink(inode.target_path),
             InodeInner::ExtendedSymlink(inode) => symlink(inode.target_path),
             InodeInner::BasicCharacterDevice(inode) => character_device(inode.device_number),
@@ -128,60 +128,60 @@ impl From<InodeInner> for InnerNode<SquashfsFileReader> {
     }
 }
 
-/// Unread file for filesystem
+/// Inode of a file, which says where its data is in the image
 #[derive(Debug, PartialEq, Eq, Clone)]
-pub enum SquashfsFileReader {
+pub enum FileInode {
     Basic(BasicFile),
     Extended(ExtendedFile),
 }
 
-impl SquashfsFileReader {
+impl FileInode {
     pub fn file_len(&self) -> usize {
         match self {
-            SquashfsFileReader::Basic(basic) => basic.file_size as usize,
-            SquashfsFileReader::Extended(extended) => extended.file_size as usize,
+            FileInode::Basic(basic) => basic.file_size as usize,
+            FileInode::Extended(extended) => extended.file_size as usize,
         }
     }
 
     pub fn frag_index(&self) -> usize {
         match self {
-            SquashfsFileReader::Basic(basic) => basic.frag as usize,
-            SquashfsFileReader::Extended(extended) => extended.frag_index as usize,
+            FileInode::Basic(basic) => basic.frag as usize,
+            FileInode::Extended(extended) => extended.frag_index as usize,
         }
     }
 
     pub fn block_sizes(&self) -> &[DataSize] {
         match self {
-            SquashfsFileReader::Basic(basic) => &basic.block_sizes,
-            SquashfsFileReader::Extended(extended) => &extended.block_sizes,
+            FileInode::Basic(basic) => &basic.block_sizes,
+            FileInode::Extended(extended) => &extended.block_sizes,
         }
     }
 
     pub fn blocks_start(&self) -> u64 {
         match self {
-            SquashfsFileReader::Basic(basic) => basic.blocks_start,
-            SquashfsFileReader::Extended(extended) => extended.blocks_start,
+            FileInode::Basic(basic) => basic.blocks_start,
+            FileInode::Extended(extended) => extended.blocks_start,
         }
     }
 
     pub fn block_offset(&self) -> u32 {
         match self {
-            SquashfsFileReader::Basic(basic) => basic.block_offset,
-            SquashfsFileReader::Extended(extended) => extended.block_offset,
+            FileInode::Basic(basic) => basic.block_offset,
+            FileInode::Extended(extended) => extended.block_offset,
         }
     }
 }
 
-/// Read file from other SquashfsFile or an user file
-pub enum SquashfsFileWriter<'a, 'b, 'c> {
+/// Where the data of a file comes from when the image is written
+pub enum FileSource<'a, 'b, 'c> {
     UserDefined(Arc<Mutex<dyn Read + 'c>>),
-    SquashfsFile(FilesystemReaderFile<'a, 'b>),
+    SquashfsFile(FileHandle<'a, 'b>),
     Consumed(usize, Added),
 }
 
-impl fmt::Debug for SquashfsFileWriter<'_, '_, '_> {
+impl fmt::Debug for FileSource<'_, '_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FileWriter").finish()
+        f.debug_struct("FileSource").finish()
     }
 }
 

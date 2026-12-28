@@ -14,7 +14,7 @@ use crate::traits::squashfs::{
 use crate::traits::types;
 use crate::v4::compressor::{CompressionOptions, Compressor};
 use crate::v4::dir::Dir;
-use crate::v4::filesystem::node::{Node, NodeHeader, Nodes, SquashfsFileReader};
+use crate::v4::filesystem::node::{FileInode, Node, NodeHeader, Nodes};
 use crate::v4::filesystem::reader::{FilesystemReader, V4Blocks};
 use crate::v4::inode::{Inode, InodeInner};
 use crate::v4::metadata;
@@ -232,7 +232,7 @@ impl<'b> SquashfsVersion<'b> for V4 {
     type CompressionOptions = CompressionOptions;
     type Inode = Inode;
     type Dir = Dir;
-    type Node = Node<SquashfsFileReader>;
+    type Node = Node<FileInode>;
     type Blocks = V4Blocks;
     type FilesystemReader = FilesystemReader<'b>;
 

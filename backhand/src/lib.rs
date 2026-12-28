@@ -80,11 +80,11 @@ pub use crate::v3::V3;
 pub use crate::v4::V4;
 pub use crate::v4::data::DataSize;
 pub use crate::v4::filesystem::node::{
-    InnerNode, LazyFile, Node, NodeHeader, SquashfsBlockDevice, SquashfsCharacterDevice,
-    SquashfsDir, SquashfsFileReader, SquashfsFileWriter, SquashfsSymlink,
+    FileInode, FileSource, InnerNode, LazyFile, Node, NodeHeader, SquashfsBlockDevice,
+    SquashfsCharacterDevice, SquashfsDir, SquashfsSymlink,
 };
-pub use crate::v4::filesystem::reader::SquashfsReadFile;
-pub use crate::v4::filesystem::reader::{FilesystemReader, FilesystemReaderFile};
+pub use crate::v4::filesystem::reader::FileReader;
+pub use crate::v4::filesystem::reader::{FileHandle, FilesystemReader};
 pub use crate::v4::filesystem::writer::{
     CompressionExtra, ExtraXz, FilesystemCompressor, FilesystemWriter,
 };

@@ -27,9 +27,8 @@ use crate::v4::reader::WriteSeek;
 use crate::v4::squashfs::SuperBlock;
 use crate::v4::unix_string::OsStrExt;
 use crate::{
-    DEFAULT_BLOCK_SIZE, DEFAULT_PAD_LEN, FilesystemReader, Flags, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE,
-    Node, NodeHeader, SquashfsBlockDevice, SquashfsCharacterDevice, SquashfsDir,
-    SquashfsFileWriter,
+    DEFAULT_BLOCK_SIZE, DEFAULT_PAD_LEN, FileSource, FilesystemReader, Flags, MAX_BLOCK_SIZE,
+    MIN_BLOCK_SIZE, Node, NodeHeader, SquashfsBlockDevice, SquashfsCharacterDevice, SquashfsDir,
 };
 
 /// Inodes of the image being written. Hard links share one inode.
@@ -125,7 +124,7 @@ pub struct FilesystemWriter<'a, 'b, 'c> {
     /// Compressor used when writing
     pub(crate) fs_compressor: FilesystemCompressor,
     /// All files and directories in filesystem, including root
-    pub(crate) root: Nodes<SquashfsFileWriter<'a, 'b, 'c>>,
+    pub(crate) root: Nodes<FileSource<'a, 'b, 'c>>,
     /// The log2 of the block size. If the two fields do not agree, the archive is considered corrupted.
     pub(crate) block_log: u16,
     pub(crate) pad_len: u32,
@@ -270,7 +269,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
                 let inner = match &node.inner {
                     InnerNode::File(file) => {
                         let reader = reader.file(file);
-                        InnerNode::File(SquashfsFileWriter::SquashfsFile(reader))
+                        InnerNode::File(FileSource::SquashfsFile(reader))
                     }
                     InnerNode::Symlink(x) => InnerNode::Symlink(x.clone()),
                     InnerNode::Dir(x) => InnerNode::Dir(*x),
@@ -306,7 +305,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
     }
 
     //find the node relative to this path and return a mutable reference
-    fn mut_node<S>(&mut self, find_path: S) -> Option<&mut Node<SquashfsFileWriter<'a, 'b, 'c>>>
+    fn mut_node<S>(&mut self, find_path: S) -> Option<&mut Node<FileSource<'a, 'b, 'c>>>
     where
         S: AsRef<Path>,
     {
@@ -320,7 +319,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
         &mut self,
         path: P,
         header: NodeHeader,
-        node: InnerNode<SquashfsFileWriter<'a, 'b, 'c>>,
+        node: InnerNode<FileSource<'a, 'b, 'c>>,
     ) -> Result<(), BackhandError>
     where
         P: AsRef<Path>,
@@ -352,7 +351,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
         P: AsRef<Path>,
     {
         let reader = Arc::new(Mutex::new(reader));
-        let new_file = InnerNode::File(SquashfsFileWriter::UserDefined(reader));
+        let new_file = InnerNode::File(FileSource::UserDefined(reader));
         self.insert_node(path, header, new_file)?;
         Ok(())
     }
@@ -375,7 +374,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
         S: Into<PathBuf>,
         P: AsRef<Path>,
     {
-        let new_file = InnerNode::File(SquashfsFileWriter::LazyFile(LazyFile::new(source)));
+        let new_file = InnerNode::File(FileSource::LazyFile(LazyFile::new(source)));
         self.insert_node(path, header, new_file)?;
         Ok(())
     }
@@ -396,7 +395,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
     where
         P: AsRef<Path>,
     {
-        let new_file = InnerNode::File(SquashfsFileWriter::Hole(size));
+        let new_file = InnerNode::File(FileSource::Hole(size));
         self.insert_node(path, header, new_file)?;
         Ok(())
     }
@@ -404,7 +403,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
     /// Take a mutable reference to existing file at `find_path`
     ///
     /// If the file is a hard link, this separates it from the other links, which keep their data.
-    pub fn mut_file<S>(&mut self, find_path: S) -> Option<&mut SquashfsFileWriter<'a, 'b, 'c>>
+    pub fn mut_file<S>(&mut self, find_path: S) -> Option<&mut FileSource<'a, 'b, 'c>>
     where
         S: AsRef<Path>,
     {
@@ -429,7 +428,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
     {
         let file = self.mut_file(find_path).ok_or(BackhandError::FileNotFound)?;
         let reader = Arc::new(Mutex::new(reader));
-        *file = SquashfsFileWriter::UserDefined(reader);
+        *file = FileSource::UserDefined(reader);
         Ok(())
     }
 
@@ -446,7 +445,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
         P: Into<PathBuf>,
     {
         let file = self.mut_file(find_path).ok_or(BackhandError::FileNotFound)?;
-        *file = SquashfsFileWriter::LazyFile(LazyFile::new(source));
+        *file = FileSource::LazyFile(LazyFile::new(source));
         Ok(())
     }
 
@@ -611,22 +610,22 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
         for (number, file) in files {
             // the data of a hard link is written once
             if let Some((filesize, added)) = written.get(number) {
-                *file = SquashfsFileWriter::Consumed(*filesize, added.clone());
+                *file = FileSource::Consumed(*filesize, added.clone());
                 continue;
             }
             let (filesize, added) = match file {
-                SquashfsFileWriter::UserDefined(file) => {
+                FileSource::UserDefined(file) => {
                     let file_ptr = Arc::clone(file);
                     let mut file_lock =
                         file_ptr.lock().map_err(|_| BackhandError::MutexPoisoned)?;
                     data_writer.add_bytes(&mut *file_lock, &mut writer)?
                 }
-                SquashfsFileWriter::LazyFile(lazy) => {
+                FileSource::LazyFile(lazy) => {
                     // the file descriptor lives only for this file, not for the whole write
                     let mut reader = lazy.open()?;
                     data_writer.add_bytes(&mut reader, &mut writer)?
                 }
-                SquashfsFileWriter::SquashfsFile(file) => {
+                FileSource::SquashfsFile(file) => {
                     // if the source file and the destination files are both
                     // squashfs files and use the same compressor and block_size
                     // just copy the data, don't compress->decompress
@@ -641,7 +640,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
                         data_writer.add_bytes(file.reader(), &mut writer)?
                     }
                 }
-                SquashfsFileWriter::Hole(size) => {
+                FileSource::Hole(size) => {
                     // nothing to read: the whole file is a list of hole blocks
                     let blocks_start = writer.stream_position()?;
                     let blocks = size.div_ceil(u64::from(block_size)) as usize;
@@ -653,10 +652,10 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
                     };
                     (*size as usize, added)
                 }
-                SquashfsFileWriter::Consumed(_, _) => unreachable!(),
+                FileSource::Consumed(_, _) => unreachable!(),
             };
             written.insert(*number, (filesize, added.clone()));
-            *file = SquashfsFileWriter::Consumed(filesize, added);
+            *file = FileSource::Consumed(filesize, added);
         }
         Ok(())
     }
@@ -730,7 +729,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
         let filename = node.fullpath.file_name().unwrap_or(OsStr::new("/"));
         //if not a dir, return the entry
         match &node.inner {
-            InnerNode::File(SquashfsFileWriter::Consumed(filesize, added)) => {
+            InnerNode::File(FileSource::Consumed(filesize, added)) => {
                 return Entry::file(
                     filename,
                     node.header,
@@ -1301,8 +1300,8 @@ mod hardlink_tests {
                 let mut data = vec![];
                 fs.file(file).reader().read_to_end(&mut data).unwrap();
                 let links = match file {
-                    crate::SquashfsFileReader::Basic(_) => 1,
-                    crate::SquashfsFileReader::Extended(file) => file.link_count,
+                    crate::FileInode::Basic(_) => 1,
+                    crate::FileInode::Extended(file) => file.link_count,
                 };
                 let name = node.fullpath.file_name().unwrap().to_str().unwrap().to_string();
                 out.push((name, node.inode_number.unwrap(), links, data));

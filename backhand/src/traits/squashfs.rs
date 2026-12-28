@@ -12,7 +12,7 @@ use solana_nohash_hasher::{IntMap, IntSet};
 
 use crate::error::BackhandError;
 use crate::kinds::{InnerKind, Kind};
-use crate::traits::block_reader::{BlockReaderVersion, FilesystemReaderFile};
+use crate::traits::block_reader::{BlockReaderVersion, FileHandle};
 use crate::traits::filesystem::FilesystemReaderTrait;
 use crate::traits::types::Compressor;
 use crate::v4::filesystem::normalize_squashfs_path;
@@ -372,8 +372,8 @@ impl<'b, V: SquashfsVersion<'b>> GenericSquashfs<'b, V> {
     pub fn file<'a>(
         &'a self,
         file: &'a <V::Blocks as BlockReaderVersion<'b>>::File,
-    ) -> FilesystemReaderFile<'a, 'b, V::Blocks> {
-        FilesystemReaderFile::new(&self.filesystem, file)
+    ) -> FileHandle<'a, 'b, V::Blocks> {
+        FileHandle::new(&self.filesystem, file)
     }
 
     /// Get the compressor for this squashfs

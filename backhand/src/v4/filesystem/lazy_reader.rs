@@ -4,11 +4,11 @@ use no_std_io2::io::Seek;
 use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::io::{Cursor, SeekFrom};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use deku::prelude::*;
-use solana_nohash_hasher::IntMap;
+use solana_nohash_hasher::{IntMap, IntSet};
 
 use crate::error::BackhandError;
 use crate::kinds::{Kind, LE_V4_0};
@@ -145,14 +145,42 @@ impl<'b> LazyFilesystemReader<'b> {
         let dir_inode = self.find_inode(&path)?;
         let location = DirLocation::new(&dir_inode).ok_or(BackhandError::UnexpectedInode)?;
 
+        let children = self.children(&path, location)?;
+        children.iter().map(|(path, inode)| self.node(path, inode)).collect()
+    }
+
+    /// Convert into a [`FilesystemReader`] that has only the node at `path`, the directories
+    /// above it, and all nodes below it
+    ///
+    /// The errors are the same as for [`Self::open`].
+    pub fn into_subtree<P>(mut self, path: P) -> Result<FilesystemReader<'b>, BackhandError>
+    where
+        P: AsRef<Path>,
+    {
+        let path = normalize_squashfs_path(path.as_ref())?;
         let mut nodes = vec![];
-        for dir in self.listing(location)? {
-            for entry in &dir.dir_entries {
-                let inode = self.inode(InodeRef::new(&dir, entry))?;
-                nodes.push(self.node(&path.join(entry.name()?), &inode)?);
+        for parent in path.ancestors().skip(1) {
+            nodes.push(self.open(parent)?);
+        }
+
+        // A corrupt image can have a directory that contains itself
+        let mut visited_dirs = IntSet::default();
+        let inode = self.find_inode(&path)?;
+        let mut pending = vec![(path, inode)];
+        while let Some((path, inode)) = pending.pop() {
+            nodes.push(self.node(&path, &inode)?);
+            if let Some(location) = DirLocation::new(&inode) {
+                if !visited_dirs.insert(inode.header.inode_number) {
+                    error!("directory inode {} is used two times", inode.header.inode_number);
+                    return Err(BackhandError::UnexpectedInode);
+                }
+                pending.extend(self.children(&path, location)?);
             }
         }
-        Ok(nodes)
+
+        nodes.sort();
+        self.filesystem.root = Nodes { nodes };
+        Ok(self.filesystem)
     }
 
     /// Return a file handler for this file
@@ -180,6 +208,22 @@ impl<'b> LazyFilesystemReader<'b> {
                 Some(InodeRef::new(dir, entry))
             })
             .ok_or(BackhandError::FileNotFound)
+    }
+
+    /// Read the path and the inode of each entry in the directory at `path`
+    fn children(
+        &self,
+        path: &Path,
+        location: DirLocation,
+    ) -> Result<Vec<(PathBuf, Inode)>, BackhandError> {
+        let mut children = vec![];
+        for dir in self.listing(location)? {
+            for entry in &dir.dir_entries {
+                let inode = self.inode(InodeRef::new(&dir, entry))?;
+                children.push((path.join(entry.name()?), inode));
+            }
+        }
+        Ok(children)
     }
 
     fn node(&self, path: &Path, inode: &Inode) -> Result<Node<SquashfsFileReader>, BackhandError> {

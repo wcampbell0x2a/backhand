@@ -125,7 +125,6 @@ fn test_paths() {
     }
 }
 
-/// A corrupt image must return errors, and must not panic
 #[test]
 #[cfg(feature = "any-xz")]
 fn test_corrupt_images_do_not_panic() {
@@ -148,6 +147,7 @@ fn test_corrupt_images_do_not_panic() {
         let _ = lazy.open("link");
         let _ = lazy.read_dir("/");
         let _ = lazy.read_dir("dir");
+        let _ = lazy.into_subtree("/");
     }
 }
 

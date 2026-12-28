@@ -21,7 +21,7 @@ use crate::v4::filesystem::node::{InnerNode, LazyFile, Nodes};
 use crate::v4::filesystem::normalize_squashfs_path;
 use crate::v4::fragment;
 use crate::v4::id::Id;
-use crate::v4::inode::InodeId;
+use crate::v4::inode::{InodeId, SYMLINK_TARGET_SIZE_MAX};
 use crate::v4::metadata::{self, METADATA_MAXSIZE, MetadataWriter};
 use crate::v4::reader::WriteSeek;
 use crate::v4::squashfs::SuperBlock;
@@ -452,6 +452,9 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
 
     /// Insert symlink `path` -> `link`
     ///
+    /// Return [`BackhandError::InvalidFilePath`] if `link` is longer than 65,535 bytes. Linux
+    /// cannot read a `link` that is longer than one memory page.
+    ///
     /// The `uid` and `gid` in `header` are added to FilesystemWriters id's
     pub fn push_symlink<P, S>(
         &mut self,
@@ -463,7 +466,13 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
         P: AsRef<Path>,
         S: Into<PathBuf>,
     {
-        let new_symlink = InnerNode::Symlink(SquashfsSymlink { link: link.into() });
+        let link = link.into();
+        let target_size = link.as_os_str().as_bytes().len();
+        if target_size > SYMLINK_TARGET_SIZE_MAX as usize {
+            error!("symlink target is {target_size} bytes, maximum is {SYMLINK_TARGET_SIZE_MAX}");
+            return Err(BackhandError::InvalidFilePath);
+        }
+        let new_symlink = InnerNode::Symlink(SquashfsSymlink { link });
         self.insert_node(path, header, new_symlink)?;
         Ok(())
     }

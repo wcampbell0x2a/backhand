@@ -7,6 +7,9 @@ use deku::prelude::*;
 use crate::v3::data::DataSize;
 use crate::v3::dir::DirectoryIndex;
 
+#[allow(non_upper_case_globals)]
+const TiB2: u128 = 0x200_0000_0000;
+
 #[derive(Debug, DekuRead, Clone, PartialEq, Eq)]
 #[deku(
     ctx = "bytes_used: u64, block_size: u32, block_log: u16, type_endian: deku::ctx::Endian, order: deku::ctx::Order",
@@ -183,6 +186,7 @@ pub struct ExtendedFile {
     pub blocks_start: u64,
     pub frag_index: u32,
     pub block_offset: u32,
+    #[deku(assert = "((*file_size as u128) < TiB2)")]
     pub file_size: u64,
     #[deku(count = "block_count(block_size, block_log, *frag_index, *file_size)")]
     pub block_sizes: Vec<DataSize>,
@@ -284,4 +288,25 @@ pub struct ExtendedDeviceSpecialFile {
 pub struct ExtendedIPCNode {
     pub link_count: u32,
     pub xattr_index: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn test_file_larger_than_limit_is_an_error() {
+        const FILE_SIZE_POSITION: usize = 32;
+        let mut bytes = [0; 64];
+        bytes[0] = InodeId::ExtendedFile as u8;
+        bytes[FILE_SIZE_POSITION..][..8].copy_from_slice(&(TiB2 as u64).to_le_bytes());
+
+        let inode = Inode::from_reader_with_ctx(
+            &mut Reader::new(&mut Cursor::new(bytes)),
+            (0, 4096, 12, deku::ctx::Endian::Little, deku::ctx::Order::Lsb0),
+        );
+        assert!(matches!(inode, Err(DekuError::Assertion(_))), "{inode:?}");
+    }
 }

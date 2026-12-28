@@ -1,5 +1,7 @@
 mod common;
 
+use std::path::Path;
+
 use assert_cmd::prelude::*;
 
 #[test]
@@ -118,4 +120,67 @@ fn test_unsquashfs_cli_auto_offset() {
             .unwrap();
         cmd.assert().code(&[0] as &[i32]);
     }
+}
+
+/// Run `unsquashfs-backhand` on `image_path` and return its exit code, stdout and stderr
+#[cfg(any(feature = "any-xz", feature = "v3_lzma"))]
+fn unsquashfs(args: &[&str], image_path: &str) -> (Option<i32>, String, String) {
+    let output = common::get_base_command("unsquashfs-backhand")
+        .env("RUST_LOG", "none")
+        .args(args)
+        .arg(image_path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    (output.status.code(), stdout, stderr)
+}
+
+#[test]
+#[cfg(feature = "any-xz")]
+fn test_path_filter_list() {
+    common::download_asset("re815xe");
+    let image_path = "test-assets/test_re815_xev160/870D97.squashfs";
+    let (_, all, _) = unsquashfs(&["-l", "--quiet"], image_path);
+
+    for filter in ["/", "/usr", "/usr/bin/wget", "/www/webpages/data"] {
+        let expected: String = all
+            .lines()
+            .filter(|line| {
+                let path = Path::new(line);
+                path.starts_with(filter) || Path::new(filter).starts_with(path)
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        for kind_args in [&[][..], &["--kind", "le_v4_0"]] {
+            let args = [&["-l", "--quiet", "--path-filter", filter], kind_args].concat();
+            let result = unsquashfs(&args, image_path);
+            assert_eq!(result, (Some(0), expected.clone(), String::new()), "{args:?}");
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "any-xz")]
+fn test_path_filter_missing_path() {
+    common::download_asset("re815xe");
+    let image_path = "test-assets/test_re815_xev160/870D97.squashfs";
+    for filter in ["/missing", "/usr/bin/wget/child"] {
+        for quiet_args in [&[][..], &["--quiet"]] {
+            let args = [&["-l", "--path-filter", filter], quiet_args].concat();
+            let result = unsquashfs(&args, image_path);
+            assert_eq!(result, (Some(1), String::new(), String::new()), "{args:?}");
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "v3_lzma")]
+fn test_path_filter_v3() {
+    common::download_asset("v3_netgear");
+    let image_path = "test-assets/test_v3_netgear/netgear_v3.sqsh";
+    let (code, list, _) = unsquashfs(&["-l", "--quiet", "--path-filter", "/bin"], image_path);
+    assert_eq!(code, Some(0));
+    assert!(list.starts_with("/\n/bin\n/bin/"), "{list}");
+    assert!(list.lines().skip(1).all(|line| line.starts_with("/bin")), "{list}");
 }

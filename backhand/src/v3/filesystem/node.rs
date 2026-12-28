@@ -1,16 +1,11 @@
-use core::fmt;
 use core::num::NonZeroUsize;
-use no_std_io2::io::Read;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
-use super::super::data::Added;
 use super::super::data::DataSize;
 use super::super::id::Id;
 use super::super::inode::{BasicFile, ExtendedFile, InodeHeader, InodeInner};
 use super::normalize_squashfs_path;
-use super::reader::FileHandle;
 use crate::error::BackhandError;
 use crate::v4::unix_string::OsStringExt;
 
@@ -92,7 +87,6 @@ impl<T> Node<T> {
 /// Filesystem node
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InnerNode<T> {
-    /// Either [`FileInode`] or [`FileSource`]
     File(T),
     Symlink(SquashfsSymlink),
     Dir(SquashfsDir),
@@ -169,19 +163,6 @@ impl FileInode {
             FileInode::Basic(basic) => basic.block_offset,
             FileInode::Extended(extended) => extended.block_offset,
         }
-    }
-}
-
-/// Where the data of a file comes from when the image is written
-pub enum FileSource<'a, 'b, 'c> {
-    UserDefined(Arc<Mutex<dyn Read + 'c>>),
-    SquashfsFile(FileHandle<'a, 'b>),
-    Consumed(usize, Added),
-}
-
-impl fmt::Debug for FileSource<'_, '_, '_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FileSource").finish()
     }
 }
 

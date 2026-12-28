@@ -1,6 +1,7 @@
 //! Read single files and directories, without a read of the full inode and directory tables
 
 use no_std_io2::io::Seek;
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::io::{Cursor, SeekFrom};
@@ -130,7 +131,7 @@ impl<'b> LazyFilesystemReader<'b> {
     {
         let path = normalize_squashfs_path(path.as_ref())?;
         let inode = self.find_inode(&path)?;
-        self.node(&path, &inode)
+        self.node(path, &inode)
     }
 
     /// Read the nodes in the directory at `path`, in the order of their names
@@ -146,7 +147,7 @@ impl<'b> LazyFilesystemReader<'b> {
         let location = DirLocation::new(&dir_inode).ok_or(BackhandError::UnexpectedInode)?;
 
         let children = self.children(&path, location)?;
-        children.iter().map(|(path, inode)| self.node(path, inode)).collect()
+        children.into_iter().map(|(path, inode)| self.node(path, &inode)).collect()
     }
 
     /// Convert into a [`FilesystemReader`] that has only the node at `path`, the directories
@@ -168,14 +169,15 @@ impl<'b> LazyFilesystemReader<'b> {
         let inode = self.find_inode(&path)?;
         let mut pending = vec![(path, inode)];
         while let Some((path, inode)) = pending.pop() {
-            nodes.push(self.node(&path, &inode)?);
             if let Some(location) = DirLocation::new(&inode) {
                 if !visited_dirs.insert(inode.header.inode_number) {
                     error!("directory inode {} is used two times", inode.header.inode_number);
                     return Err(BackhandError::UnexpectedInode);
                 }
-                pending.extend(self.children(&path, location)?);
+                // The last item is next, so this visits the nodes in the order of their paths
+                pending.extend(self.children(&path, location)?.into_iter().rev());
             }
+            nodes.push(self.node(path, &inode)?);
         }
 
         nodes.sort();
@@ -226,10 +228,14 @@ impl<'b> LazyFilesystemReader<'b> {
         Ok(children)
     }
 
-    fn node(&self, path: &Path, inode: &Inode) -> Result<Node<SquashfsFileReader>, BackhandError> {
+    fn node(
+        &self,
+        path: PathBuf,
+        inode: &Inode,
+    ) -> Result<Node<SquashfsFileReader>, BackhandError> {
         let header = NodeHeader::from_inode(inode.header, &self.filesystem.id_table)?;
         let inner = Squashfs::inner_node(inode.id, inode)?;
-        let mut node = Node::new(path.to_path_buf(), header, inner);
+        let mut node = Node::new(path, header, inner);
         node.inode_number = Some(inode.header.inode_number);
         Ok(node)
     }
@@ -245,11 +251,12 @@ impl<'b> LazyFilesystemReader<'b> {
             return Ok(vec![]);
         }
         let end = location.offset.saturating_add(location.len);
-        let mut position = self.superblock.dir_table + location.block;
-        let mut bytes = vec![];
+        let first_block = self.metadata_block(self.superblock.dir_table + location.block)?;
+        let mut bytes = Cow::Borrowed(&first_block.bytes);
+        let mut position = first_block.next;
         while bytes.len() < end {
             let block = self.metadata_block(position)?;
-            bytes.extend_from_slice(&block.bytes);
+            bytes.to_mut().extend_from_slice(&block.bytes);
             position = block.next;
         }
         Ok(Dir::read_listing(&bytes[location.offset..end], self.filesystem.kind.inner.type_endian))
@@ -324,25 +331,19 @@ impl InodeRef {
     where
         F: FnMut(u64) -> Result<Arc<MetadataBlock>, BackhandError>,
     {
-        let mut position = superblock.inode_table + self.block;
-        let mut bytes = vec![];
+        let first_block = metadata_block(superblock.inode_table + self.block)?;
+        let first_bytes = first_block
+            .bytes
+            .get(self.offset..)
+            .ok_or(BackhandError::CorruptedOrInvalidSquashfs)?;
+        let mut bytes = Cow::Borrowed(first_bytes);
+        let mut position = first_block.next;
         // The length of an inode is known only after it is decoded, and an inode can continue in
         // the blocks that follow. Double the count each time, so that a file with many data
         // blocks does not make this slow.
         let mut block_count = 1;
         loop {
-            for _ in 0..block_count {
-                if position >= superblock.dir_table {
-                    break;
-                }
-                let block = metadata_block(position)?;
-                bytes.extend_from_slice(&block.bytes);
-                position = block.next;
-            }
-
-            let inode_bytes =
-                bytes.get(self.offset..).ok_or(BackhandError::CorruptedOrInvalidSquashfs)?;
-            let mut cursor = Cursor::new(inode_bytes);
+            let mut cursor = Cursor::new(&bytes);
             let inode = Inode::from_reader_with_ctx(
                 &mut Reader::new(&mut cursor),
                 (
@@ -353,11 +354,19 @@ impl InodeRef {
                 ),
             );
             match inode {
-                Err(DekuError::Incomplete(_)) if position < superblock.dir_table => {
-                    block_count *= 2;
-                }
+                Err(DekuError::Incomplete(_)) if position < superblock.dir_table => {}
                 inode => return Ok(inode?),
             }
+
+            for _ in 0..block_count {
+                if position >= superblock.dir_table {
+                    break;
+                }
+                let block = metadata_block(position)?;
+                bytes.to_mut().extend_from_slice(&block.bytes);
+                position = block.next;
+            }
+            block_count *= 2;
         }
     }
 }

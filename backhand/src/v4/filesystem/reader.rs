@@ -1,7 +1,7 @@
 use std::sync::{Mutex, RwLock};
 
 use crate::error::BackhandError;
-use crate::kinds::Kind;
+use crate::kinds::{Kind, LE_V4_0};
 use crate::traits::block_reader::{self, BlockReaderVersion, Cache};
 use crate::v4::compressor::CompressionOptions;
 use crate::v4::data::DataSize;
@@ -9,7 +9,7 @@ use crate::v4::filesystem::node::Nodes;
 use crate::v4::fragment::Fragment;
 use crate::v4::id::Id;
 use crate::v4::reader::BufReadSeek;
-use crate::{Node, Squashfs, SquashfsFileReader};
+use crate::{LazyFilesystemReader, Node, SquashfsFileReader};
 
 /// A file's `frag_index` when it has no tail stored in a fragment block
 const NO_FRAGMENT: usize = 0xffffffff;
@@ -111,15 +111,14 @@ pub struct FilesystemReader<'b> {
 }
 
 impl<'b> FilesystemReader<'b> {
-    /// Call [`Squashfs::from_reader`], then [`Squashfs::into_filesystem_reader`]
+    /// Read all inodes and directories of the image, but not the data of files
     ///
     /// With default kind: [`crate::kind::LE_V4_0`] and offset `0`.
     pub fn from_reader<R>(reader: R) -> Result<Self, BackhandError>
     where
         R: BufReadSeek + 'b,
     {
-        let squashfs = Squashfs::from_reader_with_offset(reader, 0)?;
-        squashfs.into_filesystem_reader()
+        Self::from_reader_with_offset(reader, 0)
     }
 
     /// Same as [`Self::from_reader`], but seek'ing to `offset` in `reader` before reading
@@ -127,8 +126,7 @@ impl<'b> FilesystemReader<'b> {
     where
         R: BufReadSeek + 'b,
     {
-        let squashfs = Squashfs::from_reader_with_offset(reader, offset)?;
-        squashfs.into_filesystem_reader()
+        Self::from_reader_with_offset_and_kind(reader, offset, Kind::from_inner(LE_V4_0))
     }
 
     /// Same as [`Self::from_reader_with_offset`], but setting custom `kind`
@@ -140,8 +138,8 @@ impl<'b> FilesystemReader<'b> {
     where
         R: BufReadSeek + 'b,
     {
-        let squashfs = Squashfs::from_reader_with_offset_and_kind(reader, offset, kind)?;
-        squashfs.into_filesystem_reader()
+        LazyFilesystemReader::from_reader_with_offset_and_kind(reader, offset, kind)?
+            .into_filesystem_reader()
     }
 
     /// Return a file handler for this file

@@ -1,29 +1,19 @@
 //! Read from on-disk image
 
 use no_std_io2::io::Seek;
-use std::ffi::OsString;
 use std::io::{Cursor, SeekFrom};
-use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::RwLock;
 
 use deku::prelude::*;
-use solana_nohash_hasher::{IntMap, IntSet};
+use solana_nohash_hasher::IntMap;
 
 use crate::error::BackhandError;
 use crate::kinds::{Kind, LE_V4_0};
 use crate::v4::compressor::{CompressionOptions, Compressor};
-use crate::v4::dir::Dir;
-use crate::v4::filesystem::node::{InnerNode, Nodes};
 use crate::v4::fragment::Fragment;
-use crate::v4::inode::{Inode, InodeId, InodeInner};
+use crate::v4::inode::Inode;
 use crate::v4::metadata;
 use crate::v4::reader::{BufReadSeek, SquashFsReader, SquashfsReaderWithOffset};
-use crate::v4::unix_string::OsStringExt;
-use crate::{
-    Export, FilesystemReader, Id, Node, NodeHeader, SquashfsBlockDevice, SquashfsCharacterDevice,
-    SquashfsDir, SquashfsFileReader, SquashfsSymlink,
-};
+use crate::{Export, FilesystemReader, Id, LazyFilesystemReader};
 
 /// 128KiB
 pub const DEFAULT_BLOCK_SIZE: u32 = 0x20000;
@@ -448,223 +438,21 @@ impl<'b> Squashfs<'b> {
         Ok(squashfs)
     }
 
-    /// # Returns
-    /// - `Ok(Some(Vec<Dir>))` when found dir
-    /// - `Ok(None)`           when empty dir
-    pub(crate) fn dir_from_index(
-        &self,
-        block_index: u64,
-        file_size: u32,
-        block_offset: usize,
-    ) -> Result<Option<Vec<Dir>>, BackhandError> {
-        trace!("- block index : {:02x?}", block_index);
-        trace!("- file_size   : {:02x?}", file_size);
-        trace!("- block offset: {:02x?}", block_offset);
-        if file_size < 4 {
-            return Ok(None);
-        }
-
-        let Some(offset) = self.dir_blocks.0.get(&block_index) else {
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        };
-        let Some(block) = &self.dir_blocks.1.get(*offset as usize..) else {
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        };
-
-        if (block.len() as u32) < (block_offset as u32 + file_size - 3) {
-            return Err(BackhandError::CorruptedOrInvalidSquashfs);
-        }
-
-        let bytes = &block[block_offset..][..file_size as usize - 3];
-        let dirs = Dir::read_listing(bytes, self.kind.inner.type_endian);
-
-        trace!("finish");
-        Ok(Some(dirs))
-    }
-
-    fn extract_dir(
-        &self,
-        fullpath: &mut PathBuf,
-        root: &mut Nodes<SquashfsFileReader>,
-        dir_inode: &Inode,
-        id_table: &[Id],
-        visited_inodes: &mut IntSet<u32>,
-    ) -> Result<(), BackhandError> {
-        // A corrupted image can point a dir entry back at a dir that is already being read,
-        // and following that would recurse until the stack is gone
-        if !visited_inodes.insert(dir_inode.header.inode_number) {
-            error!("self referential dir to already read inode");
-            return Err(BackhandError::UnexpectedInode);
-        }
-
-        let dirs = match &dir_inode.inner {
-            InodeInner::BasicDirectory(basic_dir) => {
-                trace!("BASIC_DIR inodes: {:02x?}", basic_dir);
-                self.dir_from_index(
-                    u64::from(basic_dir.block_index),
-                    u32::from(basic_dir.file_size),
-                    basic_dir.block_offset as usize,
-                )?
-            }
-            InodeInner::ExtendedDirectory(ext_dir) => {
-                trace!("EXT_DIR: {:#02x?}", ext_dir);
-                self.dir_from_index(
-                    u64::from(ext_dir.block_index),
-                    ext_dir.file_size,
-                    ext_dir.block_offset as usize,
-                )?
-            }
-            _ => return Err(BackhandError::UnexpectedInode),
-        };
-        if let Some(dirs) = dirs {
-            for d in &dirs {
-                trace!("extracting entry: {:#?}", d.dir_entries);
-                for entry in &d.dir_entries {
-                    let Ok(inode_key) = (d.inode_num as i32 + entry.inode_offset as i32).try_into()
-                    else {
-                        return Err(BackhandError::CorruptedOrInvalidSquashfs);
-                    };
-                    let Some(found_inode) = &self.inodes.get(&inode_key) else {
-                        return Err(BackhandError::CorruptedOrInvalidSquashfs);
-                    };
-                    let header = found_inode.header;
-                    fullpath.push(entry.name()?);
-
-                    if entry.t.into_base_type() == InodeId::BasicDirectory {
-                        // its a dir, extract all children inodes
-                        self.extract_dir(fullpath, root, found_inode, &self.id, visited_inodes)?;
-                    }
-                    let inner = Self::inner_node(entry.t, found_inode)?;
-                    let mut node = Node::new(
-                        fullpath.clone(),
-                        NodeHeader::from_inode(header, id_table)?,
-                        inner,
-                    );
-                    node.inode_number = Some(header.inode_number);
-                    root.nodes.push(node);
-                    fullpath.pop();
-                }
-            }
-        }
-        //TODO: todo!("verify all the paths are valid");
-        Ok(())
-    }
-
-    /// Convert `inode` into the node that `entry_type` says it is
-    pub(crate) fn inner_node(
-        entry_type: InodeId,
-        inode: &Inode,
-    ) -> Result<InnerNode<SquashfsFileReader>, BackhandError> {
-        let inner = match entry_type {
-            InodeId::BasicDirectory | InodeId::ExtendedDirectory => {
-                InnerNode::Dir(SquashfsDir::default())
-            }
-            InodeId::BasicFile | InodeId::ExtendedFile => {
-                let file = match &inode.inner {
-                    InodeInner::BasicFile(file) => SquashfsFileReader::Basic(file.clone()),
-                    InodeInner::ExtendedFile(file) => SquashfsFileReader::Extended(file.clone()),
-                    _ => return Err(BackhandError::UnexpectedInode),
-                };
-                InnerNode::File(file)
-            }
-            InodeId::BasicSymlink | InodeId::ExtendedSymlink => {
-                let link = Self::symlink_target_path(inode)?;
-                InnerNode::Symlink(SquashfsSymlink { link })
-            }
-            InodeId::BasicCharacterDevice | InodeId::ExtendedCharacterDevice => {
-                let device_number = Self::char_device_number(inode)?;
-                InnerNode::CharacterDevice(SquashfsCharacterDevice { device_number })
-            }
-            InodeId::BasicBlockDevice | InodeId::ExtendedBlockDevice => {
-                let device_number = Self::block_device_number(inode)?;
-                InnerNode::BlockDevice(SquashfsBlockDevice { device_number })
-            }
-            InodeId::BasicNamedPipe | InodeId::ExtendedNamedPipe => InnerNode::NamedPipe,
-            InodeId::BasicSocket | InodeId::ExtendedSocket => InnerNode::Socket,
-        };
-        Ok(inner)
-    }
-
-    /// Symlink target path
-    ///
-    /// # Returns
-    /// `Ok(target_path)`
-    fn symlink_target_path(inode: &Inode) -> Result<PathBuf, BackhandError> {
-        let target_path = match &inode.inner {
-            InodeInner::BasicSymlink(basic_sym) => Some(&basic_sym.target_path),
-            InodeInner::ExtendedSymlink(ext_sym) => Some(&ext_sym.target_path),
-            _ => None,
-        };
-        if let Some(target_path) = target_path {
-            let path = OsString::from_vec(target_path.to_vec());
-            return Ok(PathBuf::from(path));
-        }
-
-        error!("symlink not found");
-        Err(BackhandError::FileNotFound)
-    }
-
-    /// Char Device Number
-    ///
-    /// # Returns
-    /// `Ok(dev_num)`
-    fn char_device_number(inode: &Inode) -> Result<u32, BackhandError> {
-        match &inode.inner {
-            InodeInner::BasicCharacterDevice(spc_file) => return Ok(spc_file.device_number),
-            InodeInner::ExtendedCharacterDevice(spc_file) => return Ok(spc_file.device_number),
-            _ => {}
-        }
-
-        error!("char dev not found");
-        Err(BackhandError::FileNotFound)
-    }
-
-    /// Block Device Number
-    ///
-    /// # Returns
-    /// `Ok(dev_num)`
-    fn block_device_number(inode: &Inode) -> Result<u32, BackhandError> {
-        match &inode.inner {
-            InodeInner::BasicBlockDevice(spc_file) => return Ok(spc_file.device_number),
-            InodeInner::ExtendedBlockDevice(spc_file) => return Ok(spc_file.device_number),
-            _ => {}
-        }
-
-        error!("block dev not found");
-        Err(BackhandError::FileNotFound)
-    }
-
     /// Convert into [`FilesystemReader`] by extracting all file bytes and converting into a filesystem
     /// like structure in-memory
+    ///
+    /// This reads the inodes and directories from the image again, so it ignores changes to
+    /// [`Self::inodes`] and [`Self::dir_blocks`].
     pub fn into_filesystem_reader(self) -> Result<FilesystemReader<'b>, BackhandError> {
-        info!("creating fs tree");
-        let mut root = Nodes::new_root(NodeHeader::from_inode(self.root_inode.header, &self.id)?);
-        root.nodes[0].inode_number = Some(self.root_inode.header.inode_number);
-        let mut visited_inodes = IntSet::default();
-        self.extract_dir(
-            &mut PathBuf::from("/"),
-            &mut root,
-            &self.root_inode,
-            &self.id,
-            &mut visited_inodes,
-        )?;
-        root.nodes.sort();
-
-        info!("created fs tree");
-        let filesystem = FilesystemReader {
-            kind: self.kind,
-            block_size: self.superblock.block_size,
-            block_log: self.superblock.block_log,
-            compressor: Some(self.superblock.compressor.into()),
-            compression_options: self.compression_options,
-            mod_time: self.superblock.mod_time,
-            id_table: self.id,
-            fragments: self.fragments,
-            root,
-            reader: Mutex::new(Box::new(self.file)),
-            cache: RwLock::new(Cache::default()),
-            no_duplicate_files: self.superblock.data_has_been_deduplicated(),
-        };
-        Ok(filesystem)
+        LazyFilesystemReader::new(
+            self.kind,
+            self.superblock,
+            self.compression_options,
+            self.root_inode,
+            self.fragments,
+            self.id,
+            self.file,
+        )?
+        .into_filesystem_reader()
     }
 }

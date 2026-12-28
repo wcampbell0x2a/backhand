@@ -132,10 +132,8 @@ pub fn create_squashfs_from_kind<'b>(
         #[cfg(not(feature = "v3"))]
         (3, 0) | (3, 1) => Err(crate::error::BackhandError::UnsupportedSquashfsVersion(3, 0)),
         (4, 0) => {
-            let squashfs = crate::v4::squashfs::Squashfs::from_reader_with_offset_and_kind(
-                reader, offset, kind,
-            )?;
-            let filesystem = squashfs.into_filesystem_reader()?;
+            let filesystem =
+                crate::FilesystemReader::from_reader_with_offset_and_kind(reader, offset, kind)?;
             Ok(Box::new(filesystem) as Box<dyn FilesystemReaderTrait + 'b>)
         }
         _ => Err(crate::error::BackhandError::UnsupportedSquashfsVersion(major, minor)),

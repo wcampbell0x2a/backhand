@@ -14,9 +14,12 @@ use solana_nohash_hasher::{IntMap, IntSet};
 use crate::error::BackhandError;
 use crate::kinds::{Kind, LE_V4_0};
 use crate::traits::block_reader::Cache;
+use crate::v4::compressor::CompressionOptions;
 use crate::v4::dir::{Dir, DirEntry};
 use crate::v4::filesystem::node::Nodes;
 use crate::v4::filesystem::normalize_squashfs_path;
+use crate::v4::fragment::Fragment;
+use crate::v4::id::Id;
 use crate::v4::inode::{Inode, InodeInner};
 use crate::v4::metadata;
 use crate::v4::reader::{BufReadSeek, SquashFsReader, SquashfsReaderWithOffset};
@@ -93,12 +96,24 @@ impl<'b> LazyFilesystemReader<'b> {
         let fragments = reader.fragments(&superblock, &kind)?.map(|(_, table)| table);
         let (_, id_table) = reader.id(&superblock, &kind)?;
 
-        let mut metadata_blocks = IntMap::default();
         let root_inode = InodeRef::root(&superblock).read(&superblock, &kind, |position| {
-            MetadataBlock::cached(&mut metadata_blocks, position, &mut reader, &superblock, &kind)
+            Ok(Arc::new(MetadataBlock::read(&mut reader, position, &superblock, &kind)?))
         })?;
-        let root_header = NodeHeader::from_inode(root_inode.header, &id_table)?;
 
+        Self::new(kind, superblock, compression_options, root_inode, fragments, id_table, reader)
+    }
+
+    /// `reader` must have the image at offset 0
+    pub(crate) fn new(
+        kind: Kind,
+        superblock: SuperBlock,
+        compression_options: Option<CompressionOptions>,
+        root_inode: Inode,
+        fragments: Option<Vec<Fragment>>,
+        id_table: Vec<Id>,
+        reader: Box<dyn BufReadSeek + 'b>,
+    ) -> Result<Self, BackhandError> {
+        let root_header = NodeHeader::from_inode(root_inode.header, &id_table)?;
         let filesystem = FilesystemReader {
             kind,
             block_size: superblock.block_size,
@@ -113,12 +128,7 @@ impl<'b> LazyFilesystemReader<'b> {
             cache: RwLock::new(Cache::default()),
             no_duplicate_files: superblock.data_has_been_deduplicated(),
         };
-        Ok(Self {
-            filesystem,
-            superblock,
-            root_inode,
-            metadata_blocks: Mutex::new(metadata_blocks),
-        })
+        Ok(Self { filesystem, superblock, root_inode, metadata_blocks: Mutex::default() })
     }
 
     /// Find the node at `path`
@@ -131,7 +141,7 @@ impl<'b> LazyFilesystemReader<'b> {
     {
         let path = normalize_squashfs_path(path.as_ref())?;
         let inode = self.find_inode(&path)?;
-        self.node(path, &inode)
+        self.node(path, inode)
     }
 
     /// Read the nodes in the directory at `path`, in the order of their names
@@ -147,7 +157,7 @@ impl<'b> LazyFilesystemReader<'b> {
         let location = DirLocation::new(&dir_inode).ok_or(BackhandError::UnexpectedInode)?;
 
         let children = self.children(&path, location)?;
-        children.into_iter().map(|(path, inode)| self.node(path, &inode)).collect()
+        children.into_iter().map(|(path, inode)| self.node(path, inode)).collect()
     }
 
     /// Convert into a [`FilesystemReader`] that has only the node at `path`, the directories
@@ -177,12 +187,25 @@ impl<'b> LazyFilesystemReader<'b> {
                 // The last item is next, so this visits the nodes in the order of their paths
                 pending.extend(self.children(&path, location)?.into_iter().rev());
             }
-            nodes.push(self.node(path, &inode)?);
+            nodes.push(self.node(path, inode)?);
         }
 
         nodes.sort();
         self.filesystem.root = Nodes { nodes };
         Ok(self.filesystem)
+    }
+
+    /// Convert into a [`FilesystemReader`] that has all nodes of the image
+    pub(crate) fn into_filesystem_reader(self) -> Result<FilesystemReader<'b>, BackhandError> {
+        let expected_count = self.superblock.inode_count as usize;
+        let filesystem = self.into_subtree("/")?;
+        let inode_numbers: IntSet<u32> =
+            filesystem.files().filter_map(|node| node.inode_number).collect();
+        if inode_numbers.len() != expected_count {
+            error!("inodes {} != superblock.inode_count {expected_count}", inode_numbers.len());
+            return Err(BackhandError::CorruptedOrInvalidSquashfs);
+        }
+        Ok(filesystem)
     }
 
     /// Return a file handler for this file
@@ -228,14 +251,9 @@ impl<'b> LazyFilesystemReader<'b> {
         Ok(children)
     }
 
-    fn node(
-        &self,
-        path: PathBuf,
-        inode: &Inode,
-    ) -> Result<Node<SquashfsFileReader>, BackhandError> {
+    fn node(&self, path: PathBuf, inode: Inode) -> Result<Node<SquashfsFileReader>, BackhandError> {
         let header = NodeHeader::from_inode(inode.header, &self.filesystem.id_table)?;
-        let inner = Squashfs::inner_node(inode.id, inode)?;
-        let mut node = Node::new(path, header, inner);
+        let mut node = Node::new(path, header, inode.inner.into());
         node.inode_number = Some(inode.header.inode_number);
         Ok(node)
     }
@@ -264,14 +282,14 @@ impl<'b> LazyFilesystemReader<'b> {
 
     fn metadata_block(&self, position: u64) -> Result<Arc<MetadataBlock>, BackhandError> {
         let mut blocks = self.metadata_blocks.lock().map_err(|_| BackhandError::MutexPoisoned)?;
+        let entry = match blocks.entry(position) {
+            Entry::Occupied(block) => return Ok(Arc::clone(block.get())),
+            Entry::Vacant(entry) => entry,
+        };
         let mut reader = self.filesystem.reader.lock().map_err(|_| BackhandError::MutexPoisoned)?;
-        MetadataBlock::cached(
-            &mut blocks,
-            position,
-            &mut *reader,
-            &self.superblock,
-            &self.filesystem.kind,
-        )
+        let block =
+            MetadataBlock::read(&mut *reader, position, &self.superblock, &self.filesystem.kind)?;
+        Ok(Arc::clone(entry.insert(Arc::new(block))))
     }
 }
 
@@ -283,22 +301,16 @@ struct MetadataBlock {
 }
 
 impl MetadataBlock {
-    /// Return the block at `position` from `blocks`, or read it from `reader` and add it
-    fn cached<R: BufReadSeek>(
-        blocks: &mut IntMap<u64, Arc<Self>>,
-        position: u64,
+    fn read<R: BufReadSeek>(
         reader: &mut R,
+        position: u64,
         superblock: &SuperBlock,
         kind: &Kind,
-    ) -> Result<Arc<Self>, BackhandError> {
-        let entry = match blocks.entry(position) {
-            Entry::Occupied(block) => return Ok(Arc::clone(block.get())),
-            Entry::Vacant(entry) => entry,
-        };
+    ) -> Result<Self, BackhandError> {
         reader.seek(SeekFrom::Start(position))?;
         let bytes = metadata::read_block(reader, superblock, kind)?;
         let next = reader.stream_position()?;
-        Ok(Arc::clone(entry.insert(Arc::new(Self { bytes, next }))))
+        Ok(Self { bytes, next })
     }
 }
 

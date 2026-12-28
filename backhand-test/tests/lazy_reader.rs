@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use backhand::kind::{self, Kind};
 use backhand::{
     BackhandError, BufReadSeek, FilesystemReader, FilesystemWriter, InnerNode,
-    LazyFilesystemReader, Node, NodeHeader, SquashfsFileReader,
+    LazyFilesystemReader, Node, NodeHeader, Squashfs, SquashfsBlockDevice, SquashfsCharacterDevice,
+    SquashfsDir, SquashfsFileReader, SquashfsSymlink,
 };
 
 /// Open each path of an image with both readers, and compare the results
@@ -123,6 +124,58 @@ fn test_paths() {
     for path in ["dir/file", "link"] {
         assert!(matches!(lazy.read_dir(path), Err(BackhandError::UnexpectedInode)), "{path}");
     }
+}
+
+/// Return an image that has one node of each type
+#[cfg(feature = "any-xz")]
+fn image_with_all_types() -> Vec<u8> {
+    let header = NodeHeader::new(0o640, 0, 0, 5);
+    let mut fs = FilesystemWriter::default();
+    fs.set_time(768);
+    fs.push_block_device(1, "block", header).unwrap();
+    fs.push_char_device(2, "char", header).unwrap();
+    fs.push_dir("dir", header).unwrap();
+    fs.push_fifo("fifo", header).unwrap();
+    fs.push_socket("socket", header).unwrap();
+    fs.push_symlink("target", "symlink", header).unwrap();
+    write_image(&mut fs)
+}
+
+#[test]
+#[cfg(feature = "any-xz")]
+fn test_all_types() {
+    let image = image_with_all_types();
+    let direct = FilesystemReader::from_reader(Cursor::new(&image)).unwrap();
+    let from_squashfs =
+        Squashfs::from_reader(Cursor::new(&image)).unwrap().into_filesystem_reader().unwrap();
+
+    let expected = [
+        ("/", InnerNode::Dir(SquashfsDir::default())),
+        ("/block", InnerNode::BlockDevice(SquashfsBlockDevice { device_number: 1 })),
+        ("/char", InnerNode::CharacterDevice(SquashfsCharacterDevice { device_number: 2 })),
+        ("/dir", InnerNode::Dir(SquashfsDir::default())),
+        ("/fifo", InnerNode::NamedPipe),
+        ("/socket", InnerNode::Socket),
+        ("/symlink", InnerNode::Symlink(SquashfsSymlink { link: "target".into() })),
+    ];
+    for filesystem in [direct, from_squashfs] {
+        let nodes: Vec<_> = filesystem
+            .files()
+            .map(|node| (node.fullpath.to_str().unwrap(), node.inner.clone()))
+            .collect();
+        assert_eq!(nodes, expected);
+        assert_eq!(filesystem.mod_time, 768);
+    }
+}
+
+#[test]
+#[cfg(feature = "any-xz")]
+fn test_wrong_inode_count_is_an_error() {
+    const INODE_COUNT_POSITION: usize = 4;
+    let mut image = image_with_all_types();
+    image[INODE_COUNT_POSITION] += 1;
+    let result = FilesystemReader::from_reader(Cursor::new(image));
+    assert!(matches!(result, Err(BackhandError::CorruptedOrInvalidSquashfs)));
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use core::fmt;
 use core::num::NonZeroUsize;
 use no_std_io2::io::Read;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use crate::error::BackhandError;
 use crate::v4::data::Added;
 use crate::v4::filesystem::normalize_squashfs_path;
-use crate::v4::inode::{BasicFile, ExtendedFile, InodeHeader};
+use crate::v4::inode::{BasicFile, ExtendedFile, InodeHeader, InodeInner};
+use crate::v4::unix_string::OsStringExt;
 use crate::{DataSize, FilesystemReaderFile, Id};
 
 /// File information for Node
@@ -93,6 +95,32 @@ pub enum InnerNode<T> {
     BlockDevice(SquashfsBlockDevice),
     NamedPipe,
     Socket,
+}
+
+impl From<InodeInner> for InnerNode<SquashfsFileReader> {
+    fn from(inode: InodeInner) -> Self {
+        let symlink = |target_path| {
+            Self::Symlink(SquashfsSymlink { link: OsString::from_vec(target_path).into() })
+        };
+        let character_device =
+            |device_number| Self::CharacterDevice(SquashfsCharacterDevice { device_number });
+        let block_device = |device_number| Self::BlockDevice(SquashfsBlockDevice { device_number });
+        match inode {
+            InodeInner::BasicDirectory(_) | InodeInner::ExtendedDirectory(_) => {
+                Self::Dir(SquashfsDir::default())
+            }
+            InodeInner::BasicFile(file) => Self::File(SquashfsFileReader::Basic(file)),
+            InodeInner::ExtendedFile(file) => Self::File(SquashfsFileReader::Extended(file)),
+            InodeInner::BasicSymlink(inode) => symlink(inode.target_path),
+            InodeInner::ExtendedSymlink(inode) => symlink(inode.target_path),
+            InodeInner::BasicCharacterDevice(inode) => character_device(inode.device_number),
+            InodeInner::ExtendedCharacterDevice(inode) => character_device(inode.device_number),
+            InodeInner::BasicBlockDevice(inode) => block_device(inode.device_number),
+            InodeInner::ExtendedBlockDevice(inode) => block_device(inode.device_number),
+            InodeInner::BasicNamedPipe(_) | InodeInner::ExtendedNamedPipe(_) => Self::NamedPipe,
+            InodeInner::BasicSocket(_) | InodeInner::ExtendedSocket(_) => Self::Socket,
+        }
+    }
 }
 
 /// Unread file for filesystem

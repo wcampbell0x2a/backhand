@@ -3,7 +3,7 @@
 This project uses the rust compiler. Follow instructions from [Installing Rust](rust-lang.org/tools/install).
 
 ## Justfile
-This project includes a [justfile](justfile) for ease of development. [Installing Just](github.com/casey/just?tab=readme-ov-file#installation).
+This project includes a [justfile](justfile) for ease of development. [Installing Just](https://github.com/casey/just?tab=readme-ov-file#installation).
 Hopefully this will eliminate errors before running the CI once your patch/merge request submitted!
 
 ## Building
